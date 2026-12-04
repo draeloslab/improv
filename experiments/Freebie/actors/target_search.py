@@ -319,12 +319,17 @@ class TargetSearch:
             cq = types.SimpleNamespace(gamma=self.gamma[11:], var=1.0, matern_nu=2.5)
             Koo = Koo * self._kernel(q, q, cq, ['matern'])
             Kog = Kog * self._kernel(q, np.array([[self.q_now]]), cq, ['matern'])
+        # Koo is shared by the outputs (only prior_sd and noise_sd differ), so one eigendecomposition Koo = U diag(lam) U^T
+        # serves all: (sd0^2 Koo + eta^2 I)^-1 = U diag(1 / (sd0^2 lam + eta^2)) U^T, and P = U^T Kog is one matrix product
+        # (was three general solves over every candidate: ~8 s at 480 trials x 60k candidates).
+        lam, U = np.linalg.eigh(Koo)
+        lam = np.maximum(lam, 0.0)
+        P = U.T @ Kog                                                                                       # (n, V)
+        P2, UR = P ** 2, U.T @ R
         f, v = [], []
         for j, (sd0, eta) in enumerate(zip(self.o['prior_sd'], self.o['noise_sd'])):
-            L = np.linalg.cholesky(sd0 ** 2 * Koo + eta ** 2 * np.eye(len(Xo)))
-            a = np.linalg.solve(L.T, np.linalg.solve(L, R[:, j]))
-            B = np.linalg.solve(L, sd0 ** 2 * Kog)
-            f.append(sd0 ** 2 * Kog.T @ a); v.append(sd0 ** 2 - (B ** 2).sum(0))
+            d = 1.0 / (sd0 ** 2 * lam + eta ** 2)
+            f.append(sd0 ** 2 * P.T @ (d * UR[:, j])); v.append(sd0 ** 2 - sd0 ** 4 * (d @ P2))
         self._fp, self.q_fit = (np.stack(f, 1), np.stack(v, 1)), self.q_now
 
     def posterior(self):
@@ -334,6 +339,48 @@ class TargetSearch:
         f, var = self._fp
         return self.prior_mean + f, np.sqrt(np.maximum(var, 0.0))
 
+    def mean_at(self, Xn):
+        """Posterior mean (points x outputs) at arbitrary GP inputs Xn (not only candidates), at the fatigue input of now:
+        the same GP as _direct_posterior."""
+        Xn = np.asarray(Xn, float)
+        flat = np.allclose(self.prior_mean, self.prior_mean[0])     # charge mode: no table prior, one constant mean
+        prior = np.repeat(self.prior_mean[:1], len(Xn), 0) if flat else np.array([self._prior_at(x) for x in Xn])
+        if not self.obs_x:
+            return prior
+        key = (len(self.obs_x), self.q_now)
+        if getattr(self, '_mean_cache', (None,))[0] != key:     # the solve depends only on the data and "now": once per trial
+            w = int(self.o['window']) or len(self.obs_x)
+            Xo = np.array(self.obs_x[-w:]); R = np.array(self.obs_y[-w:]) - np.array(self.obs_prior[-w:])
+            Koo = self._kernel(Xo[:, :11], Xo[:, :11], self._c_stim, ['matern'] * 11)
+            if self.fatigue:
+                cq = types.SimpleNamespace(gamma=self.gamma[11:], var=1.0, matern_nu=2.5)
+                Koo = Koo * self._kernel(Xo[:, 11:12], Xo[:, 11:12], cq, ['matern'])
+            alpha = []
+            for j, (sd0, eta) in enumerate(zip(self.o['prior_sd'], self.o['noise_sd'])):
+                L = np.linalg.cholesky(sd0 ** 2 * Koo + eta ** 2 * np.eye(len(Xo)))
+                alpha.append(sd0 ** 2 * np.linalg.solve(L.T, np.linalg.solve(L, R[:, j])))
+            self._mean_cache = (key, Xo, np.stack(alpha, 1))
+        _, Xo, alpha = self._mean_cache
+        Kon = self._kernel(Xo[:, :11], Xn[:, :11], self._c_stim, ['matern'] * 11)
+        if self.fatigue:
+            cq = types.SimpleNamespace(gamma=self.gamma[11:], var=1.0, matern_nu=2.5)
+            Kon = Kon * self._kernel(Xo[:, 11:12], np.array([[self.q_now]]), cq, ['matern'])
+        return prior + Kon.T @ alpha
+
+    def charge_slice(self, electrodes, pulse_width, amplitude, wanted, levels):
+        """Charge mode's GUI heatmap: predicted distance (deg) to the wanted change when ONE electrode of this stimulation
+        is set to each charge level (0 = off) and the others are kept. Returns (len(ELECTRODES), 1 + len(levels)) and the
+        column of each electrode's present charge (nearest level); every row passes through the stimulation itself."""
+        x0 = encode_charge(electrodes, pulse_width, amplitude, self.charge_warp)
+        warp = (lambda q: np.log1p(q / float(self.charge_warp))) if self.charge_warp else (lambda q: q)
+        cols = np.r_[0.0, np.asarray(levels, float)]
+        Xn = np.repeat(x0[None], len(ELECTRODES) * len(cols), 0)
+        for k in range(len(ELECTRODES)):
+            Xn[k * len(cols):(k + 1) * len(cols), k] = warp(cols)
+        miss = np.linalg.norm(np.nan_to_num(self.mean_at(Xn) - np.asarray(wanted, float)), axis=1).reshape(len(ELECTRODES), len(cols))
+        q0 = np.expm1(x0[:len(ELECTRODES)]) * float(self.charge_warp) if self.charge_warp else x0[:len(ELECTRODES)]
+        return miss, [int(np.argmin(np.abs(cols - q))) for q in q0]
+
     def miss_slice(self, electrodes, current, wanted):
         """Predicted distance (deg) to the wanted change over pulse width x frequency, for one electrode set and current
         (the live GUI's heatmap). Returns an array of shape (len(pws), len(fqs)); None in charge mode (no such slice)."""
@@ -341,7 +388,7 @@ class TargetSearch:
             return None
         m = self.posterior()[0] if self.optims is not None else self.prior_mean
         sel = [i for i, g in enumerate(self.grid) if g[0] == tuple(electrodes) and g[3] == current]      # pulse width, then frequency
-        return np.linalg.norm(m[sel] - np.asarray(wanted, float), axis=1).reshape(len(self.pws), len(self.fqs))
+        return np.linalg.norm(np.nan_to_num(m[sel] - np.asarray(wanted, float)), axis=1).reshape(len(self.pws), len(self.fqs))
 
     # -- next stimulation
     def current_target(self):
@@ -380,8 +427,9 @@ class TargetSearch:
             m, sd = self.prior_mean, np.broadcast_to(np.asarray(self.o['prior_sd'], float), self.prior_mean.shape)
         else:
             m, sd = self.posterior()
-        dist, spread = np.linalg.norm(m - tau, axis=1), np.sqrt((sd ** 2).sum(1))
-        size = np.linalg.norm(tau)
+        care = np.isfinite(tau)                 # a NaN target value = that output does not matter for this target
+        dist, spread = np.linalg.norm(np.nan_to_num(m - tau), axis=1), np.sqrt((sd[:, care] ** 2).sum(1))
+        size = np.linalg.norm(np.nan_to_num(tau))
         score = -dist + float(self.o['k']) * spread - float(self.reg['charge_weight']) * self.charge * size
         score = score + float(self.reg['novelty_weight']) * (1.0 - near) * size
         score[excluded] = -np.inf
@@ -430,12 +478,12 @@ class TargetSearch:
             j = i
         else:                                   # not converged: the tested stimulation the GPs now put nearest the target
             want = self.wanted_change(t, self.obs_base[-1] if self.obs_base else None)     # (picking the best single measurement would flatter it)
-            j = tried[int(np.argmin(np.linalg.norm(m[tried] - want, axis=1)))]
+            j = tried[int(np.argmin(np.linalg.norm(np.nan_to_num(m[tried] - want), axis=1)))]
         same = [y for x, y in meas_of if np.allclose(x[:11], self.X[j])]
         meas = np.mean(same, 0) if same else np.full(len(tau), np.nan)
-        dist = float(np.linalg.norm(meas - tau)) if same else None
+        dist = float(np.linalg.norm(np.nan_to_num(meas - tau))) if same else None
         acc = self.reg.get('accept_deg')
-        pred_dist = float(np.linalg.norm(m[j] - self.wanted_change(t, self.obs_base[-1] if self.obs_base else None)))
+        pred_dist = float(np.linalg.norm(np.nan_to_num(m[j] - self.wanted_change(t, self.obs_base[-1] if self.obs_base else None))))
         accepted = acc is None or pred_dist <= float(acc)    # the GP's estimate: a 1-2 repeat measurement is mostly noise
         c, pw, fq, cu = self.grid[j]
         self.dictionary.append(dict(target=tau.tolist(), name=self.names[t], outputs=self.outputs, kind='posture' if self.posture else 'change',

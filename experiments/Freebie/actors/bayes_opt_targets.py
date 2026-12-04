@@ -34,7 +34,7 @@ from . import cpu_affinity
 from .bayes_opt import BayesOptStim
 from .run_paths import get_logger, run_folder
 from .stim_gp import window_change
-from .target_search import TargetSearch, charge_setting, derived, merged, prior_from_table, table_trials, train_charge_mc
+from .target_search import ELECTRODES, TargetSearch, charge_setting, derived, merged, prior_from_table, table_trials, train_charge_mc
 
 logger = get_logger(__name__, "bayes_opt_targets.log")
 
@@ -76,7 +76,7 @@ class BayesOptTargets(BayesOptStim):
         self.script = json.loads(Path(cfg['script']).expanduser().read_text()) if self.mode == 'script' else None
         self.cmp = None
         if self.mode == 'compare':
-            c = dict(arms=['gp', 'random'], budget=30, verify_repeats=5, verify_model=True, learn_fixed=True, fixed_stims=None, reference=None)
+            c = dict(arms=['gp', 'random'], budget=30, verify_repeats=5, verify_model=True, learn_fixed=True, fixed_stims=None, reference=None, stop_within=None)
             c.update(cfg.get('compare') or {})
             self.cmp = dict(cfg=c, t=None, phase=None, queue=deque(), arm_trials={}, answers={}, since_ref=0)
         self.warm, self.t_first, self.W, self.f = [], None, None, None
@@ -165,11 +165,18 @@ class BayesOptTargets(BayesOptStim):
         wanted = None if t is None or (s.posture and base is None) else s.wanted_change(t, base)
         done = self.trials[-1] if self.trials else None
         cur = self.trial or done
-        miss = [float(np.linalg.norm(np.array([k['change'][j] for j in self.joints]) - s.wanted_change(k['target_index'], k['resting'])))
+        miss = [float(np.linalg.norm(np.nan_to_num(np.array([k['change'][j] for j in self.joints]) - s.wanted_change(k['target_index'], k['resting']))))
                 for k in self.trials if k.get('change') and None not in k['change'].values() and k.get('target_index') is not None
                 and k['target_index'] < len(s.targets) and k.get('arm') != 'reference' and (k.get('resting') is not None or not s.posture)]
         heat = None
-        if cur is not None and wanted is not None and not s.charge_mode:          # charge mode has no width x rate slice
+        if cur is not None and wanted is not None and s.charge_mode:              # electrode x charge level around the last request
+            r = cur['request']
+            levels = sorted(float(q) for q in self.cfg['space']['charges'])
+            Z, at = s.charge_slice(r['electrodes'], r['pulse_width'], r['amplitude'], wanted, levels)
+            heat = dict(miss=Z.T.tolist(), x_labels=['off'] + [f'{q:g}' for q in levels], y_labels=[str(e) for e in ELECTRODES],
+                        x_name='Charge per phase (uC)', y_name='Electrode', marks=[[c, k] for k, c in enumerate(at)],
+                        title=f"Predicted miss (deg): one electrode of {r['electrodes']} changed")
+        elif cur is not None and wanted is not None:
             r = cur['request']
             heat = dict(pw=s.pws, fq=s.fqs, electrodes=r['electrodes'], amplitude=r['amplitude'], pulse_width=r['pulse_width'],
                         frequency=r['frequency'], miss=s.miss_slice(r['electrodes'], r['amplitude'], wanted).tolist())
@@ -269,7 +276,7 @@ class BayesOptTargets(BayesOptStim):
         C.update(t=t, phase='search', arm_trials={a: [] for a in cc['arms']}, answers={})
         if cc['verify_model']:                      # what the model alone would answer before this target's search
             m = self.search.posterior()[0] if self.search.optims is not None else self.search.prior_mean
-            C['answers']['model'] = dict(candidate=int(np.argmin(np.linalg.norm(m - self.search.targets[t], axis=1))))
+            C['answers']['model'] = dict(candidate=int(np.argmin(np.linalg.norm(np.nan_to_num(m - self.search.targets[t]), axis=1))))
         rounds = [list(self.rng.permutation(cc['arms'])) for _ in range(int(cc['budget']))]
         C['queue'] = deque(a for r in rounds for a in r)
         logger.info(f"compare: target {self.search.names[t]} {self.search.targets[t].tolist()}, arms {cc['arms']} x {cc['budget']}")
@@ -285,9 +292,9 @@ class BayesOptTargets(BayesOptStim):
                 continue
             if arm == 'gp':
                 m = self.search.posterior()[0]
-                C['answers']['gp'] = dict(candidate=min({r['candidate'] for r in ok}, key=lambda i: float(np.linalg.norm(m[i] - tau))))
+                C['answers']['gp'] = dict(candidate=min({r['candidate'] for r in ok}, key=lambda i: float(np.linalg.norm(np.nan_to_num(m[i] - tau)))))
             elif arm == 'random':
-                C['answers']['random'] = dict(candidate=min(ok, key=lambda r: float(np.linalg.norm(np.array(r['change']) - tau)))['candidate'])
+                C['answers']['random'] = dict(candidate=min(ok, key=lambda r: float(np.linalg.norm(np.nan_to_num(np.array(r['change']) - tau))))['candidate'])
         for a in C['answers'].values():
             a['verify'] = []
         C['queue'] = deque(self.rng.permutation([a for a in C['answers'] for _ in range(int(cc['verify_repeats']))]).tolist())
@@ -297,7 +304,7 @@ class BayesOptTargets(BayesOptStim):
         C, t = self.cmp, self.cmp['t']
         tau = self.search.targets[t]
         m, sd = self.search.posterior() if self.search.optims is not None else (self.search.prior_mean, None)
-        miss = lambda ch: float(np.linalg.norm(np.array(ch) - tau))
+        miss = lambda ch: float(np.linalg.norm(np.nan_to_num(np.array(ch) - tau)))
         answers = {}
         for name, a in C['answers'].items():
             v = np.array([ch for ch in a['verify'] if ch is not None])
@@ -319,6 +326,15 @@ class BayesOptTargets(BayesOptStim):
             return
         if not C['queue'] and C['phase'] == 'search':      # search over: each arm's answer, then their verification
             self._compare_answers()
+        if not C['queue'] and C['phase'] == 'verify' and cc.get('stop_within') and 'gp' in C['arm_trials']:
+            v = [ch for ch in C['answers'].get('gp', {}).get('verify', []) if ch is not None]
+            used = len(C['arm_trials']['gp'])
+            miss = float(np.linalg.norm(np.nan_to_num(np.mean(v, 0) - self.search.targets[C['t']]))) if v else None
+            if miss is not None and miss > float(cc['stop_within']) and used < int(cc['budget']):
+                C['queue'] = deque(['gp'] * (int(cc['budget']) - used))     # the hit did not repeat: search on
+                C['phase'] = 'search'
+                logger.info(f"compare: {self.search.names[C['t']]} verification missed by {miss:.1f} deg (> {cc['stop_within']}): "
+                            f"searching on, {int(cc['budget']) - used} trials left")
         if not C['queue'] and C['phase'] == 'verify':      # verification over: book, then the next target
             self._compare_book()
             if C['t'] + 1 >= len(self.search.targets):
@@ -374,6 +390,12 @@ class BayesOptTargets(BayesOptStim):
             C, ch = self.cmp, (change.tolist() if measured else None)
             (C['answers'][tr['arm']]['verify'] if tr.get('phase') == 'verify' else C['arm_trials'][tr['arm']]).append(
                 ch if tr.get('phase') == 'verify' else dict(candidate=tr['candidate'], change=ch))
+            stop = C['cfg'].get('stop_within')         # deg: one measured trial this close ends the target's search
+            if stop and ch is not None and tr.get('phase') == 'search' and tr['arm'] == 'gp':
+                miss = float(np.linalg.norm(np.nan_to_num(np.array(ch) - self.search.targets[C['t']])))
+                if miss <= float(stop):
+                    C['queue'].clear()
+                    logger.info(f"compare: {self.search.names[C['t']]} reached, miss {miss:.1f} deg (<= {stop}) on trial {self.n_trials}")
         elif self.mode not in ('script', 'compare') and measured:
             done = self.search.finish_trial(tr['candidate'], change)
         if self.search.optims is not None:

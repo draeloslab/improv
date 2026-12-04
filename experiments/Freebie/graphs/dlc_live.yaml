@@ -22,7 +22,8 @@
 fes:
   source: live
   cameras: [0, 1, 2, 3, 4, 5, 6]
-  save_video: True
+  record_only: []
+  save_video: true
 
 actors:
   GUI: {package: actors.video_screen_3d, class: Visual3D, visual: VideoScreen3D}
@@ -34,7 +35,7 @@ actors:
     pred_active: false
     triangulate: false
     # align_frames is replay-only: on live cameras it stalls every step on the slowest one
-    compute_cores: 7
+    compute_cores: 4
     config_overrides:
       batch3d_backend: dlc
       dlc_engine: rtmpose_onnx
@@ -43,9 +44,20 @@ actors:
       dlc_onnx_pose_providers: [CUDAExecutionProvider, CPUExecutionProvider]
       dlc_rtmpose_det_score: 0.3
       dlc_rtmpose_max_hands: 2
+      threshold: 0.3                       # config.yaml's 0.7 kept only 4-8% of this model's keypoints (12-02)
       hand_association: geometric
+      geometric_association:               # replaces config.yaml's whole block, so every key used is listed
+        tol_px: 20                         # 12 -> 20 (12-02)
+        hold_tol_px: 40
+        hand_size_mm: [20, 200]
+        dlc_min_keypoints: 8
+        gate_mm: 100
+        max_miss: 10
+      hand_side: {mode: chirality}         # 3D hand anatomy summed along each track (12-04). Was {mode: position, camera: 0, axis: y,
+                                           # leftmost: left}: it named 230 of 231 hand-labelled October pairs the wrong way round
       triangulation_method: dlt                     # equal-weight DLT: the likelihood-weighted one gave 2.7x more joint-angle jitter and no better held-out accuracy
-      calibration_toml: 'calibration/2026-10-13_131500/calibration.toml'
+      calibration_toml: 'calibration/2026-12-02_105400/calibration.toml'
+      camera_nums: [0, 1, 2, 5]
     method: spawn
 
 

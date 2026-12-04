@@ -253,7 +253,8 @@ class Camera3DWidget(QWidget):
                  f"target {st['target']}   booked {st['booked']}/{st['n_targets']}   charge {st['charge_mc']:.1f} mC"]
         r = st['request']
         if r:
-            lines.append(f"last {r['electrodes']} {r['amplitude'] / 1000:g} mA {r['pulse_width']} us {r['frequency']} Hz ({st['mode']})")
+            amp = r['amplitude'] if isinstance(r['amplitude'], list) else [r['amplitude']]     # per-electrode list in charge mode
+            lines.append(f"last {r['electrodes']} {[a / 1000 for a in amp]} mA {r['pulse_width']} us {r['frequency']} Hz ({st['mode']})")
         lines.append('')
         lines.append(f"{'':16s}{'now':>7s}{'target':>7s}{'wanted':>7s}{'last':>7s}")
         for k, j in enumerate(st['outputs']):
@@ -273,16 +274,25 @@ class Camera3DWidget(QWidget):
             Z = np.array(h['miss'], float)
             self.bo_img.setImage(Z, levels=(float(Z.min()), max(float(Z.max()), float(Z.min()) + 1.0)))
             self.bo_img.setRect(QRectF(-0.5, -0.5, Z.shape[0], Z.shape[1]))
-            self.bo_heat.getAxis('bottom').setTicks([[(i, str(v)) for i, v in enumerate(h['pw'])]])
-            self.bo_heat.getAxis('left').setTicks([[(i, str(v)) for i, v in enumerate(h['fq'])]])
-            self.bo_heat.setTitle(f"Predicted miss (deg), electrodes {h['electrodes']}, {h['amplitude'] / 1000:g} mA", color='k')
+            charge = 'marks' in h                     # charge mode: electrode x charge level (BayesOptTargets._write_status)
+            xl, yl = (h['x_labels'], h['y_labels']) if charge else ([str(v) for v in h['pw']], [str(v) for v in h['fq']])
+            step = max(1, len(xl) // 9)
+            self.bo_heat.getAxis('bottom').setTicks([[(i, v) for i, v in enumerate(xl) if i % step == 0]])
+            self.bo_heat.getAxis('left').setTicks([[(i, v) for i, v in enumerate(yl)]])
+            self.bo_heat.setLabel('bottom', h['x_name'] if charge else 'Pulse width (us)', color='k')
+            self.bo_heat.setLabel('left', h['y_name'] if charge else 'Rate (Hz)', color='k')
+            self.bo_heat.setTitle(h['title'] if charge else f"Predicted miss (deg), electrodes {h['electrodes']}, {h['amplitude'] / 1000:g} mA", color='k')
             lo = float(Z.min())
-            for (i, j), v in np.ndenumerate(Z):
-                txt = pg.TextItem(f'{v:.0f}', color='k' if v < 0.5 * (lo + Z.max()) else 'w', anchor=(0.5, 0.5))
-                txt.setPos(i, j)
-                self.bo_heat.addItem(txt)
-                self.bo_cells.append(txt)
-            self.bo_mark.setData([h['pw'].index(h['pulse_width'])], [h['fq'].index(h['frequency'])])
+            if Z.size <= 120:                          # numbers only where they fit
+                for (i, j), v in np.ndenumerate(Z):
+                    txt = pg.TextItem(f'{v:.0f}', color='k' if v < 0.5 * (lo + Z.max()) else 'w', anchor=(0.5, 0.5))
+                    txt.setPos(i, j)
+                    self.bo_heat.addItem(txt)
+                    self.bo_cells.append(txt)
+            if charge:
+                self.bo_mark.setData([m[0] for m in h['marks']], [m[1] for m in h['marks']], size=9)
+            else:
+                self.bo_mark.setData([h['pw'].index(h['pulse_width'])], [h['fq'].index(h['frequency'])], size=16)
         self.bo_miss_curve.setData(np.arange(len(st['miss'])), np.array(st['miss'], float))
 
     def update_frames(self):

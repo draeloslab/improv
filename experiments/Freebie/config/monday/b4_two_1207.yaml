@@ -1,0 +1,32 @@
+# B4 (11-23, after 1202): two DISSOCIATED movements (harder: the extensors usually co-activate wrist and fingers).
+# wrist_only = wrist extension with the fingers still; fingers_only = finger extension with the wrist still. Each was hit
+# by only ~2 % of today's 662 trials. Seeded with the two from-scratch runs of the last 10 min (1157, 1202: 65 recent
+# trials), not the morning's. GP only; each target until one trial is within stop_within deg (max budget), then one
+# verification. Previous: b4_three_1202.yaml (wrist_up / open_hand / ulnar).
+mode: compare
+seed_runs:
+- /home/chesteklab/predictions/20261123/20261123-1157
+- /home/chesteklab/predictions/20261123/20261123-1202
+targets:
+- [30, 0, 5]
+- [0, 0, 45]
+target_names:
+- wrist_only
+- fingers_only
+optimizer:
+  electrode_length: 1.5
+  prior_sd: [19.1, 11.9, 36.7]
+  noise_sd: [5.3, 5.0, 8.9]
+  k: 0.1
+  init_random: 0
+compare:
+  arms: [gp]
+  budget: 25
+  stop_within: 12
+  verify_repeats: 1
+  verify_model: false
+  reference:
+    electrodes: [4, 16]
+    pulse_width: [150, 150]
+    amplitude: [5000, 5000]
+    every: 15

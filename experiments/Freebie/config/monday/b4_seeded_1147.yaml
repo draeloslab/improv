@@ -1,0 +1,31 @@
+# B4 (revised 11-23 after run 1119): GP-BO only, each target until ONE trial lands within stop_within deg (max budget
+# trials), no verification repeats. wrist_up was already reached in 1119 (GP answer verified at 3.0 deg), so it is left
+# out; put it back first in the list to redo it. The previous head-to-head settings: b4_compare_1119.yaml.
+mode: compare
+seed_runs:
+- /home/chesteklab/predictions/20261123/20261123-1030
+- /home/chesteklab/predictions/20261123/20261123-1047
+- /home/chesteklab/predictions/20261123/20261123-1111
+- /home/chesteklab/predictions/20261123/20261123-1119
+targets:
+- [20, -2, 50]
+- [1, -1, 4]
+target_names:
+- open_hand
+- ulnar
+optimizer:
+  electrode_length: 1.5
+  prior_sd: [19.1, 11.9, 36.7]
+  noise_sd: [5.3, 5.0, 8.9]
+  k: 0.1          # was 0.5: the exploration bonus (k x posterior SD ~ 0.5 x 38) outweighed the distance, so it never exploited
+compare:
+  arms: [gp]
+  budget: 30
+  stop_within: 10
+  verify_repeats: 0
+  verify_model: false
+  reference:
+    electrodes: [4, 16]
+    pulse_width: [150, 150]
+    amplitude: [5000, 5000]
+    every: 15

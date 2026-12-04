@@ -1,0 +1,47 @@
+mode: compare
+seed_runs:
+- /home/chesteklab/predictions/20261123/20261123-1030
+- /home/chesteklab/predictions/20261123/20261123-1047
+targets:
+- - 32
+  - 5
+  - 34
+- - 20
+  - -2
+  - 50
+- - 1
+  - -1
+  - 4
+target_names:
+- wrist_up
+- open_hand
+- ulnar
+optimizer:
+  electrode_length: 1.5
+  prior_sd:
+  - 19.1
+  - 11.9
+  - 36.7
+  noise_sd:
+  - 5.3
+  - 5.0
+  - 8.9
+  k: 0.5
+compare:
+  arms:
+  - gp
+  - random
+  budget: 30
+  verify_repeats: 5
+  verify_model: true
+  reference:
+    electrodes:
+    - 4
+    - 16
+    pulse_width:
+    - 150
+    - 150
+    amplitude:
+    - 5000
+    - 5000
+    every: 15

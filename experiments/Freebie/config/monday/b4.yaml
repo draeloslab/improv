@@ -1,0 +1,36 @@
+# B4 FINAL RUN (11-23): all seven targets in one run, GP-BO from scratch, easiest first.
+# Outputs: WRIST_EXT, WRIST_DEV (+ = ulnar), FINGER_EXT, SPREAD_MIDDLE_RING (+ = middle and ring apart). A .nan target
+# value = that output does not count for the target (the first five ignore the spread; Spock ignores the wrist).
+# SPREAD_MIDDLE_RING is noisy: the same stim repeated varies ~15 deg (today's 54 repeated stims), as much as it varies
+# across stims, so Spock's hit relies on its verification repeat (a missed repeat sends the target back to searching).
+# Thumbs-up is left out: no thumb or finger-flexor electrodes, and the live actor computes no thumb angles.
+# Previous: b4_two_1207.yaml, b4_three_1202.yaml, b4_scratch_1157.yaml, b4_seeded_1147.yaml, b4_compare_1119.yaml.
+mode: compare
+outputs: [WRIST_EXT, WRIST_DEV, FINGER_EXT, SPREAD_MIDDLE_RING]
+seed_runs: []
+targets:
+- [32, 5, 34, .nan]         # wrist_up
+- [20, -2, 50, .nan]        # open_hand
+- [15, 20, 35, .nan]        # ulnar
+- [30, 0, 5, .nan]          # wrist_only: wrist without fingers
+- [0, 0, 45, .nan]          # fingers_only: fingers without wrist
+- [.nan, .nan, 40, 20]      # spock: fingers extended, middle-ring gap (today's 18 trials with spread >= 12 and fingers >= 30: median 42 / 20)
+- [25, -20, 37, .nan]       # radial_open: the most unusual REPEATABLE pose today (radial deviation against the usual ulnar coupling, with wrist + finger extension; stim [6, 10, 12, 14] gave [25, -21, 37] twice)
+target_names: [wrist_up, open_hand, ulnar, wrist_only, fingers_only, spock, radial_open]
+optimizer:
+  electrode_length: 1.5
+  prior_sd: [19.1, 11.9, 36.7, 16.1]     # spread: SD of today's 585 measured changes
+  noise_sd: [5.3, 5.0, 8.9, 14.8]        # spread: from today's repeated stims
+  k: 0.1
+  init_random: 8
+compare:
+  arms: [gp]
+  budget: 25
+  stop_within: 12
+  verify_repeats: 1
+  verify_model: false
+  reference:
+    electrodes: [4, 16]
+    pulse_width: [150, 150]
+    amplitude: [5000, 5000]
+    every: 15
