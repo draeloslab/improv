@@ -64,6 +64,12 @@ class TIS:
         self.store_put_latencies = []    # client.put
         self.queue_put_latencies = []    # q_out.put
         self.out_folder = run_folder()
+        self._vertically_flipped_cameras = {
+            "front_left",
+            "front_right",
+            "back_left",
+            "back_right",
+        }
 
     def open_device(self, serial,
                     width, height,
@@ -299,6 +305,9 @@ class TIS:
             # 1. GStreamer buffer -> numpy (already at stream size; sizes cached in open_device)
             t0 = time.perf_counter()
             frame = self.__convert_to_numpy(buf.extract_dup(0, buf.get_size()))
+            if self.camera_name in self._vertically_flipped_cameras:
+                # Flip vertically so image top becomes bottom for these mounts.
+                frame = np.flip(frame, axis=[0,1]).copy()
             self.convert_latencies.append(time.perf_counter() - t0)
 
             try:

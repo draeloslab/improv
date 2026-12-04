@@ -47,6 +47,8 @@ def top_down_crop(image, bbox, output_size, margin=0):
         pad_top, y1 = -y1, 0
     if y2 > image_h:
         pad_bottom, y2 = y2 - image_h, image_h
+    # a box wholly outside the frame gives an empty (black) crop; a negative x2 / y2 would index from the far edge
+    x2, y2 = max(x2, x1), max(y2, y1)
     w, h = x2 - x1, y2 - y1
     pad_x, pad_y = pad_left + pad_right, pad_top + pad_bottom
     crop = np.zeros((h + pad_y, w + pad_x, c), dtype=image.dtype)

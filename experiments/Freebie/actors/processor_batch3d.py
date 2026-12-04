@@ -503,12 +503,18 @@ class ProcessorBatch3D(Actor):
         return out
 
     def _side_rule(self, config):
-        """config `hand_side`: how a tracked hand gets its right_* / left_* block. "votes" (default; MediaPipe's handedness) or
+        """config `hand_side`: how a tracked hand gets its right_* / left_* block. "chirality" (3D anatomy, any detector; the
+        best method on 699 hand-labelled hands: hand_training/identity_eval.py), "votes" (default; MediaPipe's handedness) or
         "position": the hand further left in `camera`'s image gets the `leftmost` block, the other the other one, and a lone hand
-        keeps the block it had (a new one is placed by which half of that image it is in). rtmpose_onnx has no handedness, so it
+        keeps the block it had (a new one is placed by which half of that image it is in). axis: y compares top to bottom instead
+        ("leftmost" = highest). rtmpose_onnx has no handedness, so it
         uses "position" unless config says otherwise. Which block is "leftmost" depends on how that camera faces the subject."""
         hs = dict(config.get('hand_side') or {})
         mode = str(hs.get('mode') or ('position' if getattr(self, 'dlc_engine', '') == 'rtmpose_onnx' else 'votes')).lower()
+        if mode == 'chirality':                   # 3D anatomy (hand_assoc3d.chirality), accumulated along each track
+            rule = {'mode': 'chirality', 'clip_mm': float(hs.get('clip_mm', 20.0))}
+            logger.info(f"hand_side: chirality of each 3D hand, summed along its track (clip {rule['clip_mm']} mm)")
+            return rule
         if mode != 'position':
             return None
         cam = hs.get('camera', self.camera_nums[0])
@@ -517,9 +523,10 @@ class ProcessorBatch3D(Actor):
             logger.warning(f"hand_side: camera {cam} is not a calibrated wired camera -- falling back to handedness votes")
             return None
         size = self.calib_sizes[row]
-        rule = dict(row=row, center_x=(size[0] / 2) if size is not None else 480.0,
+        axis = 1 if str(hs.get('axis', 'x')).lower() == 'y' else 0
+        rule = dict(row=row, axis=axis, center_x=(size[axis] / 2) if size is not None else (480.0, 360.0)[axis],
                     leftmost_side=0 if str(hs.get('leftmost', 'right')).lower() == 'right' else 1)
-        logger.info(f"hand_side: position in camera {cam}'s image; the leftmost hand is "
+        logger.info(f"hand_side: position in camera {cam}'s image; the {'highest' if axis else 'leftmost'} hand is "
                     f"{'right' if rule['leftmost_side'] == 0 else 'left'}_*")
         return rule
 

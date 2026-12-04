@@ -31,6 +31,20 @@ from scipy.optimize import linear_sum_assignment
 PALM = [0, 5, 9, 13, 17]          # wrist + the four MCPs (MediaPipe indices)
 
 
+def chirality(p3):
+    """(21, 3) hand -> c in mm: > 0 a RIGHT hand, < 0 a LEFT hand, NaN if undefined. n = (index MCP - wrist) x (pinky MCP -
+    wrist) points out of the palm of a right hand and out of the back of a left hand (mirror images), and the fingers curl
+    towards the palm: c = unit(n) . mean over the four fingers of (mean(PIP, DIP, tip) - MCP). Needs a right-handed world frame
+    (aniposelib's). Near 0 when the fingers are straight. Checked on 699 hand-labelled hands of 9 free-behaviour recordings
+    (hand_training/identity_eval.py): 96 % right where it answers, 93 % answered."""
+    with np.errstate(all='ignore'), warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        n = np.cross(p3[5] - p3[0], p3[17] - p3[0])
+        n = n / np.linalg.norm(n)
+        curl = np.nanmean([np.nanmean(p3[k + 1:k + 4], 0) - p3[k] for k in (5, 9, 13, 17)], 0)
+        return float(n @ curl)
+
+
 class OneEuroHand:
     """One-Euro filter over a (21, 3) hand, with whole-hand hold and reset."""
 
@@ -93,7 +107,11 @@ class HandTracker3D:
         triangulate: fn(points (C, N, 2), weights (C, N) or None) -> (N, 3), e.g. actors/triangulate.triangulator
         (None = aniposelib's unweighted DLT). min_common: keypoints two detections must share to be compared (only
         matters for partial hands). side_rule: None = a hand's right/left comes from accumulated handedness votes; a dict
-        {row, center_x, leftmost_side} = from where it is in camera `row`'s image (for detectors with no handedness)."""
+        {row, center_x, leftmost_side[, axis]} = from where it is in camera `row`'s image (for detectors with no handedness).
+        axis 0 (default) orders hands left to right; 1 top to bottom ("leftmost" is then the highest, center_x half the height).
+        {'mode': 'chirality', 'clip_mm': c}: each frame a hand's vote is its own 3D chirality (chirality(), clipped to +-c mm,
+        + = left), summed along its track; of two live hands the one with the larger sum is left, the other right; a lone
+        hand goes by the sign of its sum. Detector handedness labels are ignored (rtmpose has none)."""
         self.cg = cgroup
         self.nrows = len(cgroup.cameras)
         self.tol, self.size_mm, self.gate, self.max_miss = tol_px, size_mm, gate_mm, max_miss
@@ -221,8 +239,8 @@ class HandTracker3D:
         return hands
 
     # ------------------------------------------------------------ tracking
-    def _lateral(self, p3, row):
-        """Palm position along camera `row`'s image x (calibration pixels); inf if the hand has no palm keypoint."""
+    def _lateral(self, p3, row, axis=0):
+        """Palm position along camera `row`'s image x, or y with axis=1 (calibration pixels); inf if the hand has no palm keypoint."""
         with np.errstate(all='ignore'):
             pts = p3[PALM]
             ok = np.isfinite(pts).all(1)
@@ -230,13 +248,23 @@ class HandTracker3D:
                 ok = np.isfinite(p3).all(1); pts = p3
             if not ok.any():
                 return np.inf
-            return float(np.nanmean(self.cg.project(pts[ok].mean(0, keepdims=True))[row][:, 0]))
+            return float(np.nanmean(self.cg.project(pts[ok].mean(0, keepdims=True))[row][:, axis]))
 
     def _assign_sides(self, live):
         """side_rule: set t['side'] on the live tracks. Two or more: the two oldest, ordered left to right in the reference image;
         otherwise a track that already has a side keeps it, and a new one goes by which half of the image it is in."""
         r = self.side_rule
-        xs = {id(t): self._lateral(t['p3'], r['row']) for t in live}
+        if self._chirality_mode():                # the hand with more left evidence is left; a lone hand by its own sign
+            if len(live) >= 2:
+                pair = sorted(sorted(live, key=lambda t: -t['age'])[:2], key=lambda t: t['votes'])
+                pair[0]['side'], pair[1]['side'] = 0, 1
+                rest = [t for t in live if all(t is not q for q in pair)]       # by identity: tracks hold arrays
+            else:
+                rest = live
+            for t in rest:
+                t['side'] = 1 if t['votes'] > 0 else 0
+            return
+        xs = {id(t): self._lateral(t['p3'], r['row'], r.get('axis', 0)) for t in live}
         if len(live) >= 2:
             pair = sorted(sorted(live, key=lambda t: -t['age'])[:2], key=lambda t: xs[id(t)])
             pair[0]['side'], pair[1]['side'] = r['leftmost_side'], 1 - r['leftmost_side']
@@ -244,10 +272,19 @@ class HandTracker3D:
             if t.get('side') is None:
                 t['side'] = r['leftmost_side'] if xs[id(t)] < r['center_x'] else 1 - r['leftmost_side']
 
+    def _chirality_mode(self):
+        return isinstance(self.side_rule, dict) and self.side_rule.get('mode') == 'chirality'
+
     def step(self, dets):
         """Returns (points_3d (42, 3) right block then left, side_of_det list:
         0/1 for detections that ended up in an output hand, else None)."""
         hands = self.associate(dets) if len(dets) >= 2 else []
+        if self._chirality_mode():
+            clip = float(self.side_rule.get('clip_mm', 20.0))
+            for h in hands:
+                c = chirality(h['p3'])
+                h['chirality'] = c
+                h['votes'] = 0.0 if not np.isfinite(c) else -float(np.clip(c, -clip, clip))     # + = left
         self.last_errors = [h['err'] for h in hands]
         pairs = []
         if self.tracks and hands:

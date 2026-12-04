@@ -242,6 +242,9 @@ class RTMPoseHands:
                 continue                                          # the track ends; this camera uses the detector next step
             if self.track:
                 lo, hi = p[keep].min(0), p[keep].max(0)
+                if (hi - lo > self.frame_size).any():             # runaway box: each crop grows it until the crop cannot be allocated
+                    self.stats['lost_tracks'] += 1
+                    continue
                 t['box'], t['src'] = np.array([lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1]], np.float32), 'kp'
             self.stats['tracked_crops' if was_tracked else 'detected_crops'] += 1
             alive[fi].append((t, dict(xy=p, lik=lik_all[j], det_score=t['det_score'], box=box, track_id=t['id'], tracked=was_tracked),
