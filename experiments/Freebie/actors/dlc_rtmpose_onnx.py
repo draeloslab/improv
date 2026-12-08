@@ -7,7 +7,11 @@ re-written in numpy so no torch / deeplabcut import is needed at run time.
     net = RTMPoseHands(models_dir, det_score=0.3, max_hands=2, pose_providers=[...], track=True)
     hands = net.inference([rgb_cam0, rgb_cam1, ...], keys=[0, 1, ...])   # -> per frame, a list of hands
     hands[0][0] -> {'xy': (21, 2) frame px (NaN where DLC would drop the point), 'lik': (21,), 'det_score': float, 'box': xywh,
-                    'track_id': int, 'tracked': bool (this crop came from the previous frame's keypoints, not the detector)}
+                    'track_id': int, 'tracked': bool (this crop came from the previous frame's keypoints, not the detector),
+                    'xy_extra': (E, 2), 'lik_extra': (E,): the model's keypoints outside the 21 slots (net.layout[2][21:])}
+
+The 21 slots are HAND21 (MediaPipe order). A model without wrist / thumb_cmc labels fills them via SLOT_FROM
+(hand_layout): the 23-keypoint FESHand23SingleHand model gives wrist = styloid midpoint, thumb_cmc = thumb_mc_body.
 
 One step is: detector on the cameras that need it (one batched call), then ONE pose-net pass over every crop of every camera.
 With track=True (the live setting) the detector is skipped for a camera while it holds a hand: the next crop is the box around the
@@ -35,6 +39,57 @@ try:
 except ImportError:                                   # run as a script from actors/
     from hand_onnx import prepare_providers
     from dlc_onnx import top_down_crop
+
+
+# The hand layout every consumer uses: MediaPipe's 21-keypoint order under the Hand5 / make_project names.
+HAND21 = ['wrist', 'thumb_cmc', 'thumb_mcp', 'thumb_ip', 'thumb_tip', 'index_mcp', 'index_pip', 'index_dip', 'index_tip',
+          'middle_mcp', 'middle_pip', 'middle_dip', 'middle_tip', 'ring_mcp', 'ring_pip', 'ring_dip', 'ring_tip',
+          'pinky_mcp', 'pinky_pip', 'pinky_dip', 'pinky_tip']
+# A model without a wrist / thumb_cmc label (FESHand23SingleHand: dorsal bony landmarks) fills those two slots from its
+# own keypoints: wrist = the midpoint of the two styloids (an anatomical wrist centre), thumb_cmc = the thumb metacarpal's
+# mid-shaft point. Everything downstream (association, triangulation, Kalman, chirality, BRAND, BO) then runs unchanged.
+SLOT_FROM = {'wrist': ('radius_styloid', 'ulna_styloid'), 'thumb_cmc': ('thumb_mc_body',)}
+
+
+def hand_layout(bodyparts):
+    """A model's bodyparts -> (slots, extras, names). slots (21, 2): per HAND21 slot the two model indices averaged into
+    it (the same index twice = a copy). extras: model indices kept after the 21 slots, i.e. every keypoint not copied
+    into a slot (the forearm marker of a 22-keypoint model; the styloids and hand_center of the 23-keypoint one).
+    names: HAND21 + the extras' names."""
+    bp = list(bodyparts)
+    slots = []
+    for name in HAND21:
+        src = (name,) if name in bp else SLOT_FROM.get(name, ())
+        if not src or any(s not in bp for s in src):
+            raise ValueError(f"the model's keypoints {bp} cannot fill the hand slot {name!r}")
+        idx = [bp.index(s) for s in src]
+        slots.append(idx * 2 if len(idx) == 1 else idx)
+    slots = np.array(slots, int)
+    copied = set(slots[slots[:, 0] == slots[:, 1], 0])
+    extras = [i for i in range(len(bp)) if i not in copied]
+    return slots, extras, HAND21 + [bp[i] for i in extras]
+
+
+def to_layout(xy, lik, layout):
+    """Model outputs xy (..., K, 2), lik (..., K) -> (..., 21 + n_extras, 2), (..., 21 + n_extras) in hand_layout's
+    order. A slot averaged from two keypoints is NaN unless both are found; its likelihood is the lower of the two."""
+    slots, extras, _ = layout
+    oxy = np.concatenate([xy[..., slots, :].mean(-2), xy[..., extras, :]], -2)
+    olik = np.concatenate([lik[..., slots].min(-1), lik[..., extras]], -1)
+    return oxy, olik
+
+
+def native_order(layout, bodyparts):
+    """Positions in the layout (21 + extras) that give the model's own bodyparts back, in the model's order: for the
+    2D files DLC and the labelling tools read, which must carry the project's keypoint names."""
+    slots, extras, _ = layout
+    out = []
+    for i in range(len(bodyparts)):
+        if i in extras:
+            out.append(21 + extras.index(i))
+        else:
+            out.append(int(np.flatnonzero((slots[:, 0] == i) & (slots[:, 1] == i))[0]))
+    return out
 
 
 def simcc_decode(sx, sy, split_ratio, sigma, decode_beta, apply_softmax=True):
@@ -82,6 +137,7 @@ class RTMPoseHands:
         self.crop = tuple(self.meta['crop'])
         self.margin = self.meta['bbox_margin'] if margin is None else margin
         self.simcc = self.meta['simcc']
+        self.layout = hand_layout(self.meta['bodyparts'])      # model keypoints -> the 21 hand slots + extras
         self.det_score, self.max_hands, self.max_overlap = float(det_score), int(max_hands), float(max_overlap)
         self.pad_batch = int(pad_batch)
         self._init_tracking(track, redetect_every, refresh_every, track_pad, min_keypoints, min_likelihood, match_iou)
@@ -182,15 +238,21 @@ class RTMPoseHands:
         return np.array([x - p, y - p, w + 2 * p, h + 2 * p], np.float32)
 
     # ---- pose ----
-    def _pose(self, batch):
-        """(n, h, w, 3) crops -> xy (n, K, 2) crop px, lik (n, K). One pass; padded to pad_batch so the batch size never changes."""
+    def _pose_all(self, batch):
+        """(n, h, w, 3) crops -> xy (n, 21 + extras, 2) crop px, lik (n, 21 + extras), in hand_layout's order. One pass;
+        padded to pad_batch so the batch size never changes."""
         n = len(batch)
         if n < self.pad_batch:
             batch = np.concatenate([batch, np.repeat(batch[-1:], self.pad_batch - n, 0)])
         sx, sy = self.pose.run(None, {'x': batch})
         xy, lik = simcc_decode(sx[:n], sy[:n], self.simcc['split_ratio'], self.simcc['sigma'], self.simcc['decode_beta'],
                                self.simcc['apply_softmax'])
-        return xy[:, :21], lik[:, :21]          # the 21 hand keypoints; a model's extra outputs (forearm marker) are not used live
+        return to_layout(xy, lik, self.layout)
+
+    def _pose(self, batch):
+        """The 21 hand slots only (see _pose_all)."""
+        xy, lik = self._pose_all(batch)
+        return xy[:, :21], lik[:, :21]
 
     def inference(self, frames, keys=None):
         """RGB frames -> per frame, a list of hand dicts (see the module docstring). keys: one hashable id per frame (the camera
@@ -228,7 +290,7 @@ class RTMPoseHands:
             return out
 
         # 3. ONE pose pass over all of them
-        xy_all, lik_all = self._pose(np.stack(crops))
+        xy_all, lik_all = self._pose_all(np.stack(crops))
 
         # 4. back to frame pixels; tracks follow their keypoints
         alive = [[] for _ in frames]
@@ -236,7 +298,8 @@ class RTMPoseHands:
             p = xy_all[j].copy()
             p[:, 0] = p[:, 0] * scx + ox
             p[:, 1] = p[:, 1] * scy + oy
-            keep = np.isfinite(p).all(1) & (lik_all[j] >= self.min_likelihood)
+            p, pe, lik, like = p[:21], p[21:], lik_all[j][:21], lik_all[j][21:]          # hand slots / extras
+            keep = np.isfinite(p).all(1) & (lik >= self.min_likelihood)
             if self.track and keep.sum() < self.min_keypoints:
                 self.stats['lost_tracks'] += 1
                 continue                                          # the track ends; this camera uses the detector next step
@@ -247,8 +310,9 @@ class RTMPoseHands:
                     continue
                 t['box'], t['src'] = np.array([lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1]], np.float32), 'kp'
             self.stats['tracked_crops' if was_tracked else 'detected_crops'] += 1
-            alive[fi].append((t, dict(xy=p, lik=lik_all[j], det_score=t['det_score'], box=box, track_id=t['id'], tracked=was_tracked),
-                              float(lik_all[j][keep].mean()) if keep.any() else 0.0))
+            alive[fi].append((t, dict(xy=p, lik=lik, xy_extra=pe, lik_extra=like, det_score=t['det_score'], box=box,
+                                      track_id=t['id'], tracked=was_tracked),
+                              float(lik[keep].mean()) if keep.any() else 0.0))
         for fi, items in enumerate(alive):
             if self.track:                                        # two tracks on one hand: the better stays
                 items.sort(key=lambda it: -it[2])

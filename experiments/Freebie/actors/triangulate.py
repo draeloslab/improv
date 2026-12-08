@@ -58,18 +58,19 @@ def triangulator(cgroup, method='weighted_dlt', min_weight=0.0):
 def reprojection_refine(a2, cg, rows, tri, reject_px, block=4000):
     """Re-triangulate every keypoint from its associated views, dropping the worst view while it is more than reject_px
     off and >= 3 views remain; a point still off with 2 views is rejected. Vectorised over frames.
-    Returns points (T, 42, 3), views used (T, 42), reprojection error of the kept views (T, 42, n_calib), rejected (T, 42)
-    and dropped (T, 42, n_calib): views that were offered but removed (a dropped view, or every view of a rejected point)."""
-    T, C = a2.shape[:2]
+    a2: (T, C, K, 3) x, y, likelihood per camera (K = 42 for the live two-hand block; any K works).
+    Returns points (T, K, 3), views used (T, K), reprojection error of the kept views (T, K, n_calib), rejected (T, K)
+    and dropped (T, K, n_calib): views that were offered but removed (a dropped view, or every view of a rejected point)."""
+    T, C, K = a2.shape[:3]
     n_cal = len(cg.cameras)
-    out = np.full((T, 42, 3), np.nan)
-    nviews = np.zeros((T, 42), np.int8)
-    err_all = np.full((T, 42, n_cal), np.nan, np.float32)
-    rejected = np.zeros((T, 42), bool)
-    dropped = np.zeros((T, 42, n_cal), bool)
+    out = np.full((T, K, 3), np.nan)
+    nviews = np.zeros((T, K), np.int8)
+    err_all = np.full((T, K, n_cal), np.nan, np.float32)
+    rejected = np.zeros((T, K), bool)
+    dropped = np.zeros((T, K, n_cal), bool)
     for b0 in range(0, T, block):
         b1 = min(T, b0 + block)
-        n = (b1 - b0) * 42
+        n = (b1 - b0) * K
         pts = np.full((n_cal, n, 2), np.nan)
         w = np.zeros((n_cal, n))
         for s in range(C):
@@ -91,11 +92,11 @@ def reprojection_refine(a2, cg, rows, tri, reject_px, block=4000):
             idx = np.flatnonzero(drop)
             use[np.argmax(np.where(np.isfinite(e[:, idx]), e[:, idx], -1.0), axis=0), idx] = False
         bad = solved & (worst > reject_px)          # still off with only 2 views left: no trustworthy point
-        rejected[b0:b1] = bad.reshape(-1, 42)
+        rejected[b0:b1] = bad.reshape(-1, K)
         X[bad] = np.nan
         keep = solved & ~bad
-        dropped[b0:b1] = (use0 & ~(use & keep[None])).T.reshape(-1, 42, n_cal)
-        out[b0:b1] = X.reshape(-1, 42, 3)
-        nviews[b0:b1] = np.where(keep, k, 0).reshape(-1, 42)
-        err_all[b0:b1] = np.where(keep[None], e, np.nan).T.reshape(-1, 42, n_cal)
+        dropped[b0:b1] = (use0 & ~(use & keep[None])).T.reshape(-1, K, n_cal)
+        out[b0:b1] = X.reshape(-1, K, 3)
+        nviews[b0:b1] = np.where(keep, k, 0).reshape(-1, K)
+        err_all[b0:b1] = np.where(keep[None], e, np.nan).T.reshape(-1, K, n_cal)
     return out, nviews, err_all, rejected, dropped
