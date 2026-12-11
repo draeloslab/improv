@@ -21,8 +21,8 @@
 
 fes:
   source: live
-  cameras: [0, 1, 2, 3, 4, 5, 6]
-  record_only: []
+  cameras: [0, 1, 2, 4, 5]
+  record_only: [3, 6]
   save_video: true
 
 actors:
@@ -32,17 +32,20 @@ actors:
   ProcessorBatch3D:
     package: actors.processor_batch3d
     class: ProcessorBatch3D
-    pred_active: false
-    triangulate: false
+    pred_active: true
+    triangulate: true
     # align_frames is replay-only: on live cameras it stalls every step on the slowest one
     compute_cores: 4
     config_overrides:
       batch3d_backend: dlc
       dlc_engine: rtmpose_onnx
       dlc_onnx_frame_size: [960, 720]      # must match the videos (the detector is exported per frame size)
-      dlc_onnx_det_providers: [CUDAExecutionProvider, CPUExecutionProvider]     # NMS inside: no TensorRT
-      dlc_onnx_pose_providers: [CUDAExecutionProvider, CPUExecutionProvider]
-      dlc_rtmpose_det_score: 0.3
+      dlc_onnx_det_providers: [[TensorrtExecutionProvider, {trt_fp16_enable: true}], CUDAExecutionProvider, CPUExecutionProvider]   # YOLO: NMS outside the graph; fp16 = fp32 accuracy (test mAP 83.4 vs 83.4)
+      dlc_onnx_pose_providers: [CUDAExecutionProvider, CPUExecutionProvider]   # fp32
+      dlc_rtmpose_models_dir: /home/chesteklab/improv/experiments/Freebie/models/dlc_rtmpose_master_s1   # FESHand21Master shuffle 1 (12-10); was dlc_rtmpose_fesv2_e400 (M14)
+      dlc_rtmpose_detector_onnx: /home/chesteklab/improv/experiments/Freebie/models/dlc_rtmpose_master_s1/yolo11s-pose_det_960x720_b5.onnx   # YOLO11s-pose boxes instead of SSDLite
+      dlc_rtmpose_track: false             # detector + pose on every frame = the offline path; was tracking (redetect every 15)
+      dlc_rtmpose_det_score: 0.2           # chosen on the train images; test mAP 83.4 (SSDLite at 0.3: 75.6). Was 0.3
       dlc_rtmpose_max_hands: 2
       threshold: 0.3                       # config.yaml's 0.7 kept only 4-8% of this model's keypoints (12-02)
       hand_association: geometric
@@ -53,11 +56,12 @@ actors:
         dlc_min_keypoints: 8
         gate_mm: 100
         max_miss: 10
-      hand_side: {mode: chirality}         # 3D hand anatomy summed along each track (12-04). Was {mode: position, camera: 0, axis: y,
+      hand_side: {mode: chirality, match_mm: 5, match_votes: 40, reassign: true}   # match_*: chirality also gates cross-camera matching + tracking (12-09 replay of 1110: right/left swaps 41 -> 20, jitter p90 70 -> 51 mm)
+                                           # 3D hand anatomy summed along each track (12-04). Was {mode: position, camera: 0, axis: y,
                                            # leftmost: left}: it named 230 of 231 hand-labelled October pairs the wrong way round
       triangulation_method: dlt                     # equal-weight DLT: the likelihood-weighted one gave 2.7x more joint-angle jitter and no better held-out accuracy
-      calibration_toml: 'calibration/2026-12-02_105400/calibration.toml'
-      camera_nums: [0, 1, 2, 5]
+      calibration_toml: 'calibration/2026-12-09_103000/calibration.toml'
+      camera_nums: [0, 1, 2, 4, 5]
     method: spawn
 
 

@@ -165,6 +165,26 @@ class HandTracker3D:
         e = np.linalg.norm(self.cg.project(p3)[row] - xy, axis=1)
         return float(stat(e)) if np.isfinite(e).any() else np.inf
 
+    def _chir_conflict(self, p3, votes):
+        """True if the 3D hand's chirality clearly contradicts a track's side: side_rule match_mm set, the track's vote
+        is confident (|votes| >= match_votes, + = left) and c points the other way by more than match_mm."""
+        r = self.side_rule
+        if not self._chirality_mode() or r.get('match_mm') is None or abs(votes) < r.get('match_votes', 100.0):
+            return False
+        c = chirality(p3)
+        return bool(np.isfinite(c) and c * np.sign(votes) > r['match_mm'])      # left track (votes > 0) wants c < 0
+
+    def _near_votes(self, p3):
+        """Vote of the nearest track (palm distance within gate_mm), 0 if none."""
+        best, v = self.gate, 0.0
+        with np.errstate(all='ignore'), warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)
+            for t in self.tracks:
+                d = np.nanmean(np.linalg.norm(t['p3'][PALM] - p3[PALM], axis=1))
+                if np.isfinite(d) and d < best:
+                    best, v = d, t['votes']
+        return v
+
     def _robust_triangulate(self, views):
         """Triangulate every keypoint from all views, then repeatedly drop each keypoint's worst view while it
         reprojects worse than keypoint_tol_px and more than 2 views remain (2 rounds is enough with 4 cameras)."""
@@ -207,7 +227,7 @@ class HandTracker3D:
             with np.errstate(all='ignore'):
                 e = np.mean([np.nanmean(np.linalg.norm(proj[dets[x][0], j] - dets[x][1], axis=1))
                              for x in (a, b)])
-            if e < self.tol and self._size_ok(p3[j]):
+            if e < self.tol and self._size_ok(p3[j]) and not self._chir_conflict(p3[j], self._near_votes(p3[j])):
                 cand.append((e, a, b))
         cand.sort()
         used, hands = set(), []
@@ -218,6 +238,7 @@ class HandTracker3D:
             rows = {dets[a][0], dets[b][0]}
             views = [(dets[a][0], dets[a][1], self._w(dets[a])), (dets[b][0], dets[b][1], self._w(dets[b]))]
             p = self._triangulate(views)
+            nv = self._near_votes(p)
             for x in range(len(dets)):
                 if x in used or x in members or dets[x][0] in rows:
                     continue
@@ -227,6 +248,8 @@ class HandTracker3D:
                     ok = self._view_error(p, dets[x][0], dets[x][1]) < self.tol
                 else:
                     ok = self._view_error(p, dets[x][0], dets[x][1], np.nanmedian) < self.join_tol
+                if ok and self._chir_conflict(self._triangulate(views + [(dets[x][0], dets[x][1], self._w(dets[x]))]), nv):
+                    ok = False                       # this camera's hand would flip the hand's chirality
                 if ok:
                     members.append(x); rows.add(dets[x][0])
                     views.append((dets[x][0], dets[x][1], self._w(dets[x])))
@@ -236,7 +259,61 @@ class HandTracker3D:
             votes = sum((1.0 if dets[x][2] == 1 else -1.0) * dets[x][3] for x in members)   # + = left
             err = float(np.mean([self._view_error(p, v[0], v[1]) for v in views]))
             hands.append(dict(p3=p, members=members, votes=votes, err=err))
+        if self._chirality_mode() and self.side_rule.get('reassign') and hands:
+            self._reassign(dets, hands, used)
         return hands
+
+    def _reassign(self, dets, hands, used):
+        """side_rule reassign: a detection that sits on the wrong hand is MOVED to the hand that explains it, not dropped.
+        (1) a member whose reprojection error is under half its own hand's and under tol on another hand that has no view
+        from that camera moves there (a hand keeps >= 2 views); if that hand already has a view from the camera and
+        swapping the two lowers both errors, they swap. (2) a detection no hand took (e.g. refused by the chirality gate)
+        joins the hand it reprojects best on, if under tol, that hand has no view from its camera, and the join does not
+        contradict the hand's chirality. Every changed hand is re-triangulated."""
+        err = lambda h, x: self._view_error(h['p3'], dets[x][0], dets[x][1])
+        view = lambda x: (dets[x][0], dets[x][1], self._w(dets[x]))
+        row_of = lambda h: {dets[x][0]: x for x in h['members']}
+        changed = set()
+        for hi, h in enumerate(hands):
+            for x in list(h['members']):
+                own = err(h, x)
+                best = None
+                for gi, g in enumerate(hands):
+                    if gi == hi:
+                        continue
+                    y = row_of(g).get(dets[x][0])
+                    if y is None:
+                        e = err(g, x)
+                        if len(h['members']) > 2 and e < self.tol and e < 0.5 * own and (best is None or e < best[0]):
+                            best = (e, gi, None)
+                    else:
+                        e_x, e_y = err(g, x), err(h, y)
+                        if max(e_x, e_y) < self.tol and e_x + e_y < 0.5 * (own + err(g, y)) and (best is None or e_x < best[0]):
+                            best = (e_x, gi, y)
+                if best is None:
+                    continue
+                _, gi, y = best
+                g = hands[gi]
+                h['members'].remove(x); g['members'].append(x)
+                if y is not None:
+                    g['members'].remove(y); h['members'].append(y)
+                changed |= {hi, gi}
+        for x in range(len(dets)):
+            if x in used:
+                continue
+            cands = sorted((err(g, x), gi) for gi, g in enumerate(hands) if dets[x][0] not in row_of(g))
+            for e, gi in cands:
+                if e >= self.tol:
+                    break
+                g = hands[gi]
+                if self._chir_conflict(self._triangulate([view(m) for m in g['members']] + [view(x)]), self._near_votes(g['p3'])):
+                    continue
+                g['members'].append(x); used.add(x); changed.add(gi)
+                break
+        for gi in changed:
+            g = hands[gi]; views = [view(m) for m in g['members']]
+            g['p3'] = self._robust_triangulate(views) if len(views) > 2 else self._triangulate(views)
+            g['err'] = float(np.mean([self._view_error(g['p3'], v[0], v[1]) for v in views]))
 
     # ------------------------------------------------------------ tracking
     def _lateral(self, p3, row, axis=0):
@@ -293,6 +370,10 @@ class HandTracker3D:
                 C = np.array([[np.nanmean(np.linalg.norm(t['p3'][PALM] - h['p3'][PALM], axis=1))
                                for h in hands] for t in self.tracks])
             C = np.nan_to_num(C, nan=1e9)
+            for a, t in enumerate(self.tracks):          # never continue a track with a hand of the other side
+                for b, h in enumerate(hands):
+                    if self._chir_conflict(h['p3'], t['votes']):
+                        C[a, b] = 1e9
             ti, hi = linear_sum_assignment(C)
             pairs = [(a, b) for a, b in zip(ti, hi) if C[a, b] < self.gate]
         matched_t = {a for a, _ in pairs}

@@ -512,7 +512,9 @@ class ProcessorBatch3D(Actor):
         hs = dict(config.get('hand_side') or {})
         mode = str(hs.get('mode') or ('position' if getattr(self, 'dlc_engine', '') == 'rtmpose_onnx' else 'votes')).lower()
         if mode == 'chirality':                   # 3D anatomy (hand_assoc3d.chirality), accumulated along each track
-            rule = {'mode': 'chirality', 'clip_mm': float(hs.get('clip_mm', 20.0))}
+            rule = {'mode': 'chirality', 'clip_mm': float(hs.get('clip_mm', 20.0)),
+                    'match_mm': hs.get('match_mm'), 'match_votes': float(hs.get('match_votes', 100.0)),
+                    'reassign': bool(hs.get('reassign', False))}   # match_mm: hand_assoc3d._chir_conflict
             logger.info(f"hand_side: chirality of each 3D hand, summed along its track (clip {rule['clip_mm']} mm)")
             return rule
         if mode != 'position':
@@ -640,7 +642,8 @@ class ProcessorBatch3D(Actor):
                                     refresh_every=int(config.get('dlc_rtmpose_refresh_every', 0)),
                                     track_pad=float(config.get('dlc_rtmpose_track_pad', 0.1)),
                                     min_keypoints=int((config.get('geometric_association') or {}).get('dlc_min_keypoints', 8)),
-                                    min_likelihood=float(config.get('dlc_rtmpose_keypoint_min_likelihood', 0.3)))
+                                    min_likelihood=float(config.get('dlc_rtmpose_keypoint_min_likelihood', 0.3)),
+                                    detector_onnx=config.get('dlc_rtmpose_detector_onnx'))   # YOLO11 box detector instead of SSDLite
             self.rtm_min_lik = float(config.get('dlc_rtmpose_keypoint_min_likelihood', 0.3))
             # Detector box score a hand needs to enter the geometric association. Not `threshold` (0.7, a per-hand score
             # for MediaPipe), which would cut hands this model reports at 0.35-0.54 on a new subject; the geometry (reprojection agreement across cameras) is the real filter, so by default the box score only has to
@@ -653,7 +656,7 @@ class ProcessorBatch3D(Actor):
             logger.info(f"dlc engine: rtmpose_onnx ({models}; {self.rtm.meta['pose_snapshot']} + {self.rtm.meta['detector_snapshot']}), "
                         f"det_score {self.rtm.det_score}, max_hands {self.rtm.max_hands}, keypoint likelihood >= {self.rtm_min_lik}, "
                         f"tracking {'on (redetect every %d, refresh every %d, pad %.2f)' % (self.rtm.redetect_every, self.rtm.refresh_every, self.rtm.track_pad) if self.rtm.track else 'off'}, "
-                        f"detector {'batched x%d' % self.rtm.det_batch if self.rtm.det_b is not None else 'one frame per call'}")
+                        f"detector {'YOLO ' + str(config.get('dlc_rtmpose_detector_onnx')) + ' x%d' % self.rtm.det_batch if self.rtm.yolo is not None else 'batched x%d' % self.rtm.det_batch if self.rtm.det_b is not None else 'one frame per call'}")
             return
         if self.dlc_engine == 'onnx':
             import yaml as _yaml

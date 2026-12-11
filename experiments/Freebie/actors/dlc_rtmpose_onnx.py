@@ -21,11 +21,20 @@ hand's own keypoints from the previous step (grown by track_pad), like MediaPipe
   - every `refresh_every` steps on any camera, if set (re-anchors drift),
 and a track ends when its keypoints fall below `min_keypoints` at `min_likelihood` (the camera then goes back to the detector on
 the next step). Tracks give each hand a stable `track_id` and a stable order in the camera's list.
+With track=False (the most accurate setting; 12-10) every step runs the detector on every camera and every box _filter_boxes keeps
+(best first, score >= det_score, at most max_hands, dropped only if IoU > max_overlap with a better box) is one hand: the same
+hands as the offline path (hand_training/onnx_analyze3d.run_2d) and DLC's own top-down evaluation. Nothing downstream uses
+track_id (hand identity comes from 3D chirality), so tracking only saves detector time.
 
 The detector runs on CUDA (its NMS has data-dependent shapes, which TensorRT cannot take); the pose net can use
 TensorRT fp16. Frames must be the size the detector was exported for. If models_dir also has a batched detector
 (dlc_rtmpose_detector_<W>x<H>_b<B>.onnx, export_dlc_rtmpose_onnx.py --det-batch B), the cameras that need detection go through it in
 one call; otherwise they run one by one.
+
+detector_onnx (optional) replaces the SSDLite detector with a box-only YOLO11 hand detector (FESHand21Master
+scripts/export_yolo_det_onnx.py: (B, H, W, 3) uint8 -> (B, 5, N) centre-x, centre-y, w, h in frame px, score; no NMS inside, so it
+can run on TensorRT). All cameras that need detection go through it in one call; NMS is done here (yolo_nms). Everything after the
+boxes (tracking, filtering, crops, pose) is unchanged. On the FESHand21Master test set its boxes raise RTMPose-m from mAP 74 to ~83.
 """
 import json
 from pathlib import Path
@@ -118,7 +127,7 @@ class RTMPoseHands:
 
     def __init__(self, models_dir, frame_size=None, det_providers=None, pose_providers=None, det_score=0.3, max_hands=2,
                  margin=None, max_overlap=0.6, pad_batch=0, track=False, redetect_every=15, refresh_every=0, track_pad=0.1,
-                 min_keypoints=8, min_likelihood=0.3, match_iou=0.3):
+                 min_keypoints=8, min_likelihood=0.3, match_iou=0.3, detector_onnx=None):
         """models_dir: folder with meta.json, dlc_rtmpose_detector_<W>x<H>.onnx and dlc_rtmpose_pose.onnx.
         det_score: detector confidence a box needs to count as a hand (the detector itself reports from 0.01).
         max_hands: boxes kept per frame (best first). margin: pixels added around each box before cropping (default:
@@ -130,7 +139,9 @@ class RTMPoseHands:
         docstring). redetect_every / refresh_every: steps between detector runs on a camera that holds fewer than max_hands hands /
         on any camera (0 = never). track_pad: fraction of the box's longer side added on every side of a tracked crop, on top of
         margin (the hand moves between steps). min_keypoints / min_likelihood: a track survives while this many keypoints reach
-        this likelihood. match_iou: a detector box this close to a track is that track."""
+        this likelihood. match_iou: a detector box this close to a track is that track.
+        detector_onnx: path to a YOLO11 box-only detector (see the module docstring) used instead of the SSDLite one; det_providers
+        then apply to it (TensorRT fp16 works)."""
         models_dir = Path(models_dir)
         self.meta = json.loads((models_dir / 'meta.json').read_text())
         self.frame_size = tuple(frame_size or self.meta['frame_size'])
@@ -144,9 +155,18 @@ class RTMPoseHands:
         det_p = prepare_providers(det_providers or ['CUDAExecutionProvider', 'CPUExecutionProvider'], models_dir / 'trt_cache')
         pose_p = prepare_providers(pose_providers or ['CUDAExecutionProvider', 'CPUExecutionProvider'], models_dir / 'trt_cache')
         w, h = self.frame_size
-        self.det = ort.InferenceSession(str(models_dir / f'dlc_rtmpose_detector_{w}x{h}.onnx'), providers=det_p)
         self.pose = ort.InferenceSession(str(models_dir / 'dlc_rtmpose_pose.onnx'), providers=pose_p)
         self.det_b, self.det_batch = None, 1                     # optional batched detector: (B, H, W, 3) -> boxes, scores, image index
+        self.yolo = None
+        if detector_onnx:                                        # YOLO11 box-only detector instead of SSDLite
+            self.det = None
+            self.yolo = ort.InferenceSession(str(Path(detector_onnx).expanduser()), providers=det_p)
+            shape = self.yolo.get_inputs()[0].shape
+            if (shape[2], shape[1]) != (w, h):
+                raise ValueError(f'YOLO detector input {shape} != frame size {self.frame_size}')
+            self.det_batch = int(shape[0])
+            return
+        self.det = ort.InferenceSession(str(models_dir / f'dlc_rtmpose_detector_{w}x{h}.onnx'), providers=det_p)
         found = sorted(models_dir.glob(f'dlc_rtmpose_detector_{w}x{h}_b*.onnx'))
         if found:
             self.det_b = ort.InferenceSession(str(found[-1]), providers=det_p)
@@ -175,6 +195,14 @@ class RTMPoseHands:
         for f in frames:
             if f.shape[1::-1] != self.frame_size:
                 raise ValueError(f'frame {f.shape[1::-1]} != exported detector size {self.frame_size}')
+        if self.yolo is not None:
+            out, B = [], self.det_batch
+            for s in range(0, len(frames), B):
+                chunk = list(frames[s:s + B])
+                det = self.yolo.run(None, {'x': np.stack(chunk + [chunk[0]] * (B - len(chunk)))})[0]
+                self.stats['detector_calls'] += 1
+                out += [yolo_nms(d, self.frame_size) for d in det[:len(chunk)]]
+            return out
         if len(frames) > 1 and self.det_b is not None:
             out, B = [], self.det_batch
             for s in range(0, len(frames), B):
@@ -215,11 +243,11 @@ class RTMPoseHands:
 
     def _merge(self, tracks, dets):
         """Detector boxes (best first) into a camera's tracks: a box on a track re-anchors it, a free box starts a track."""
-        matched = set()
+        matched, n_old = set(), len(tracks)
         for score, box in dets:
             best, best_iou = None, self.match_iou
-            for j, t in enumerate(tracks):
-                if j not in matched:
+            for j, t in enumerate(tracks[:n_old]):           # only tracks from before this step: a box never overwrites
+                if j not in matched:                         # another box of the same step (_filter_boxes already split them)
                     v = _iou(_xyxy(box), _xyxy(t['box']))
                     if v >= best_iou:
                         best, best_iou = j, v
@@ -272,7 +300,11 @@ class RTMPoseHands:
         if need:
             self.stats['detector_frames'] += len(need)
             for i, (boxes, scores) in zip(need, self._raw_detect([frames[i] for i in need])):
-                self._merge(per_frame[i], self._filter_boxes(boxes, scores))
+                if self.track:
+                    self._merge(per_frame[i], self._filter_boxes(boxes, scores))
+                else:                                     # as the offline path (onnx_analyze3d.run_2d): each kept box is a hand
+                    per_frame[i][:] = [dict(id=j, box=b, src='det', det_score=s)
+                                       for j, (s, b) in enumerate(self._filter_boxes(boxes, scores))]
                 since[keys[i]] = 0
         for i, k in enumerate(keys):
             if i not in need:
@@ -326,6 +358,25 @@ class RTMPoseHands:
                 items = sorted((it for it in items if id(it[0]) in keep_ids), key=lambda it: order[id(it[0])])
             out[fi] = [it[1] for it in items]
         return out
+
+
+def yolo_nms(det, frame_size, score=0.01, iou=0.7, max_det=10):
+    """YOLO detector output for one frame (5, N): centre-x, centre-y, w, h, score -> boxes xyxy (n, 4) clipped to the frame, scores
+    (n,), best first. Ultralytics' NMS (IoU 0.7); score 0.01 as the SSDLite detector reports from 0.01 (det_score gates later)."""
+    w, h = frame_size
+    keep = det[4] >= score
+    cx, cy, bw, bh, s = det[:, keep]
+    b = np.clip(np.stack([cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2], 1), 0, [w, h, w, h])
+    order, out = np.argsort(-s), []
+    while len(order) and len(out) < max_det:
+        i, order = order[0], order[1:]
+        out.append(i)
+        ix = np.clip(np.minimum(b[i, 2], b[order, 2]) - np.maximum(b[i, 0], b[order, 0]), 0, None)
+        iy = np.clip(np.minimum(b[i, 3], b[order, 3]) - np.maximum(b[i, 1], b[order, 1]), 0, None)
+        inter = ix * iy
+        area = (b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1])
+        order = order[inter / (area[i] + area[order] - inter) <= iou]
+    return b[out].astype(np.float32), s[out].astype(np.float32)
 
 
 def _xyxy(b):
