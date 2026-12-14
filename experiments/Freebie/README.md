@@ -42,6 +42,7 @@ For the ONNX / TensorRT engines (the default), export the models once:
 scripts/trt/export_onnx.sh /path/to/hand_landmarker.task      # MediaPipe -> models/hand_trt/
 python scripts/trt/export_dlc_onnx.py --frame-size 960 720     # DeepLabCut -> models/dlc_trt/
 python scripts/trt/export_dlc_rtmpose_onnx.py --project /path/to/dlc-project   # one-hand DLC model -> models/dlc_rtmpose/
+python scripts/trt/export_yolo_onnx.py --weights last.pt --batch 5   # object YOLO (needs ultralytics) -> models/objects/
 ```
 
 ## Run
@@ -61,6 +62,7 @@ Set `SENDER_UDP_IP` / `SENDER_UDP_PORT` for the UDP destination. Add `--save-vid
 | `mediapipe_live`, `dlc_live` | live cameras | MediaPipe / DLC | GUI, UDP |
 | `mediapipe_gen`, `dlc_hand_gen`, `dlc_rtmpose_gen` | recorded video | MediaPipe / DLC | GUI, UDP |
 | `bo_stim_live` | live cameras | DLC | Bayesian-optimised stimulation requests |
+| `dlc_object_live`, `dlc_object_gen` | live cameras / recorded video | DLC + object YOLO | as `dlc_live` / `dlc_hand_gen`, plus snacks / mouth in 3D with labels |
 | `4cam_noproc`, `5cam_test`, `7cam_test` | live cameras | none | raw video |
 | `1dof_dlc_udp`, `2dof_*`, `latency_benchmarking` | live cameras | 2D DLC per camera | UART / UDP to xPC |
 

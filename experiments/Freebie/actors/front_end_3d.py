@@ -101,6 +101,7 @@ class Camera3DWidget(QWidget):
 
             self.last_points_3d = None
             self.skeleton_idx = []
+            self.last_objects = None      # newest ObjectTracker message (objects_in), drawn on every camera
 
             source_folder = Path(__file__).resolve().parent.parent
             with open(f'{source_folder}/config/config.yaml', 'r') as file:
@@ -308,6 +309,9 @@ class Camera3DWidget(QWidget):
         except Exception:
             logger.debug(f"frame fetch failed: {traceback.format_exc()}")
             frames = [None] * self.visual.num_cameras
+        objects = self.visual.getLastPrediction("objects_in")
+        if objects is not None:
+            self.last_objects = objects
         for camera_id in range(self.visual.num_cameras):
             try:
                 if frames[camera_id] is not None:
@@ -388,6 +392,7 @@ class Camera3DWidget(QWidget):
                     painter.drawLine(int(drawn[a][0]), int(drawn[a][1]),
                                      int(drawn[b][0]), int(drawn[b][1]))
 
+        self._draw_objects(painter, camera_id)
         painter.setPen(QPen(QColor(0, 255, 0), 2))
         painter.setFont(QFont("Arial", 28))
         painter.drawText(10, 40, f"cam{camera_id}")
@@ -395,6 +400,29 @@ class Camera3DWidget(QWidget):
 
         pixmap = QPixmap.fromImage(q_img)
         label.setPixmap(pixmap.scaled(label.size(), Qt.KeepAspectRatio))
+
+    def _draw_objects(self, painter, camera_id):
+        """ObjectTracker overlay: every labeled object (yellow, with its label), anchors such as the mouth (cyan), counts."""
+        msg = self.last_objects
+        if msg is None:
+            return
+        painter.setBrush(Qt.NoBrush)
+        painter.setFont(QFont("Arial", 14))
+        for cls, v in msg['objects'].items():
+            tracked = isinstance(v, list)
+            items = v if tracked else ([dict(v, label=cls)] if v is not None else [])
+            painter.setPen(QPen(QColor(255, 200, 0) if tracked else QColor(0, 200, 255), 2))
+            for o in items:
+                uv = o['uv'].get(camera_id)
+                if uv is None or not np.isfinite(uv).all():
+                    continue
+                x, y = int(uv[0]), int(uv[1])
+                painter.drawEllipse(x - 9, y - 9, 18, 18)
+                painter.drawText(x + 11, y - 6, str(o['label']))
+        painter.setPen(QPen(QColor(255, 200, 0), 2))
+        painter.setFont(QFont("Arial", 16))
+        painter.drawText(10, 70, "  ".join(f"{c}: {n['visible']} seen, {n['hidden']} hidden, {n['eaten']} eaten"
+                                           for c, n in msg['counts'].items()))
 
     # ----------------------------------------------------------- angle plotting
 

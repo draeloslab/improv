@@ -62,7 +62,8 @@ class Visual3D(Actor):
 
 
 class VideoScreen3D(ManagedActor):
-    """Feeds the 3D GUI: the newest frame per camera (images{i}_in) and the newest ProcessorBatch3D message (preds_in)."""
+    """Feeds the 3D GUI: the newest frame per camera (images{i}_in), the newest ProcessorBatch3D message (preds_in) and,
+    if wired, the newest ObjectTracker message (objects_in)."""
 
     def __init__(self, *args, **kwargs):
         """Graph kwargs: num_active_cameras."""
@@ -160,8 +161,8 @@ class VideoScreen3D(ManagedActor):
         self.frame_latencies.append(time.perf_counter() - frame_start)
         return frames
 
-    def getLastPrediction(self):
-        """Newest ProcessorBatch3D message: one dict covering every camera.
+    def getLastPrediction(self, name="preds_in"):
+        """Newest message on link `name` (ProcessorBatch3D: preds_in, ObjectTracker: objects_in): one dict covering every camera.
 
         Drained to the most recent one -- the GUI redraws on its own timer and
         only ever shows the latest state, so queued older frames are dead weight
@@ -171,7 +172,7 @@ class VideoScreen3D(ManagedActor):
         pred_start = time.perf_counter()
         msg = None
         try:
-            link = self.links["preds_in"]
+            link = self.links[name]
         except KeyError:
             return None
         try:
@@ -186,7 +187,8 @@ class VideoScreen3D(ManagedActor):
                 msg = link.get_nowait()
             except Exception:
                 break
-        self.pred_latencies.append(time.perf_counter() - pred_start)
+        if name == "preds_in":
+            self.pred_latencies.append(time.perf_counter() - pred_start)
         return msg
 
     def runStep(self):

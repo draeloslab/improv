@@ -54,6 +54,8 @@ def expand(graph, cameras=None, save_video=None, record_only=None):
         extra = dict(fes.get("generator") or {}) if source == "replay" else {}
         actors[f"Generator{slot}"] = {"package": package, "class": cls, **extra, "camera_num": cam}
         sinks = [f"VideoScreen3D.images{slot}_in", f"ProcessorBatch3D.frames{slot}_in"]
+        if "ObjectTracker" in actors:
+            sinks.append(f"ObjectTracker.frames{slot}_in")
         if save:
             actors[f"VideoSaver{slot}"] = {"package": "actors.video_saver", "class": "VideoSaver",
                                            "camera_num": cam, "method": "spawn"}
@@ -70,6 +72,8 @@ def expand(graph, cameras=None, save_video=None, record_only=None):
     actors["VideoScreen3D"]["num_active_cameras"] = len(cams) + len(rec)
     actors["ProcessorBatch3D"]["num_cameras"] = len(cams)
     actors["ProcessorBatch3D"]["camera_nums"] = cams
+    if "ObjectTracker" in actors:
+        actors["ObjectTracker"].update(num_cameras=len(cams), camera_nums=cams)
     if len(cams) < 2 and actors["ProcessorBatch3D"].get("triangulate", True):
         print(f"[fes_graph] warning: {len(cams)} camera: nothing can be triangulated", file=sys.stderr)
     return graph
