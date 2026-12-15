@@ -78,7 +78,7 @@ actors:
     score: 0.4
     classes:
       mouth: {role: anchor}
-      snack: {role: track, eaten_at: mouth, min_views_new: 3, tol_px: 15, max_gap: 20, min_seen: 5}
+      snack: {role: track, score: 0.7, eaten_at: mouth, min_views_new: 3, tol_px: 15, max_gap: 20, min_seen: 5}
     config_overrides:
       calibration_toml: 'calibration/2026-12-09_103000/calibration.toml'   # = ProcessorBatch3D's
     method: spawn

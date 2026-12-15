@@ -50,10 +50,10 @@ actors:
     model_onnx: models/objects/yolo11s_mouth_960x720_b5.onnx       # scripts/trt/export_yolo_onnx.py (+ the .json next to it)
     providers: [[TensorrtExecutionProvider, {trt_fp16_enable: true}], CUDAExecutionProvider, CPUExecutionProvider]
     align_frames: true
-    score: 0.4                     # detector threshold; per class with `score:` below
+    score: 0.4                     # detector threshold; per class with `score:` below (snack 0.7 ~ the offline F1 threshold 0.73)
     classes:
       mouth: {role: anchor}        # one point, median over the last 600 steps
-      snack: {role: track, eaten_at: mouth, min_views_new: 3, tol_px: 15, max_gap: 20, min_seen: 5}
+      snack: {role: track, score: 0.7, eaten_at: mouth, min_views_new: 3, tol_px: 15, max_gap: 20, min_seen: 5}
       # where snacks can be, in calibration mm; with entry_mm a new point near its border entered from outside
       # (instead of the image-edge rule):  volume: [[x0, y0, z0], [x1, y1, z1]], entry_mm: 40
     config_overrides:
