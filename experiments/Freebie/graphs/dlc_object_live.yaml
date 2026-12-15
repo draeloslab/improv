@@ -28,7 +28,7 @@ fes:
   source: live
   cameras: [0, 1, 2, 4, 5]
   record_only: [3, 6]
-  save_video: true
+  save_video: false
 
 actors:
   GUI: {package: actors.video_screen_3d, class: Visual3D, visual: VideoScreen3D}
@@ -78,7 +78,7 @@ actors:
     score: 0.4
     classes:
       mouth: {role: anchor}
-      snack: {role: track, score: 0.73, eaten_at: mouth, min_views_new: 3, tol_px: 15, max_gap: 20, min_seen: 5}
+      snack: {role: track, score: 0.4, eaten_at: mouth, min_views_new: 3, tol_px: 15, max_gap: 20, min_seen: 5}
     config_overrides:
       calibration_toml: 'calibration/2026-12-09_103000/calibration.toml'   # = ProcessorBatch3D's
     method: spawn
