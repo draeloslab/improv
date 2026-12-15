@@ -60,11 +60,11 @@ actors:
       calibration_toml: 'calibration/<session>/calibration.toml'   # the same calibration as ProcessorBatch3D
     method: spawn
 
-  SenderUDP: {package: actors.sender_udp, class: SenderUDP, method: spawn}
+  SenderUDP: {package: actors.sender_udp, class: SenderUDP, method: spawn, object_port: 11118}   # snacks + mouth, as dlc_object_live
 
 connections:
   ProcessorBatch3D.q_out: [SenderUDP.joints_in, VideoScreen3D.preds_in]
-  ObjectTracker.q_out: [VideoScreen3D.objects_in]
+  ObjectTracker.q_out: [VideoScreen3D.objects_in, SenderUDP.objects_in]
 
 redis_config:
   port: 6379

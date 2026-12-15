@@ -82,6 +82,19 @@ class SenderUDP(Actor):
     keypoint_hand picks the block when both hands are tracked: "right" (rows
     0-20), "left" (rows 21-41) or "auto" (whichever has more points this step).
 
+    Snacks and mouth (ObjectTracker)
+    --------------------------------
+    With an `object_port` kwarg (graph) and `objects_in` wired, every ObjectTracker step is sent (none dropped) to
+    (SENDER_UDP_IP, object_port), positions in METRES in the calibration frame like the 11115 "keypoints":
+
+        {"type": "objects", "n": 812, "frame": 1523, "t_send": 1759...,
+         "objects": {"snack": {"3": [x, y, z], "5": [...]}, "mouth": [x, y, z] | null},
+         "events": [["snack", 2, "eaten", 1520], ...]}
+
+    "objects" holds the snacks seen this step by label (hidden / eaten ones are left out) and the mouth (null = not
+    found). "events": [class, label, new / stitched / hidden / eaten, frame]; "eaten" comes max_gap frames after
+    the snack was last seen near the mouth.
+
     With `send_frame_num: true` the packet gets a third element, [packet_n, angles, {"frame_num": 1523,
     "t_cam": 1759...}], where frame_num is the camera frame counter of the newest frame in the step (the video
     frame number; packet_n is NOT, it skips whenever a step is dropped). It also carries "keypoints":
@@ -102,14 +115,16 @@ class SenderUDP(Actor):
     measured" from "measured as 0", which is a perfectly normal extended joint.
     """
 
-    def __init__(self, *args, keypoint_port=None, keypoint_hand="auto", send_frame_num=False, **kwargs):
+    def __init__(self, *args, keypoint_port=None, keypoint_hand="auto", send_frame_num=False, object_port=None, **kwargs):
         """keypoint_port: UDP port for the 3D keypoint stream (off if None). keypoint_hand: right / left / auto.
         send_frame_num: add a 3rd packet element {"frame_num", "t_cam"} (the camera frame counter, i.e. the video
-        frame number) in 3D mode; needs a BRAND vision node that accepts it (older builds drop the packet)."""
+        frame number) in 3D mode; needs a BRAND vision node that accepts it (older builds drop the packet).
+        object_port: UDP port for the snack / mouth stream from objects_in (off if None)."""
         super().__init__(*args, **kwargs)
         self.send_frame_num = bool(send_frame_num)
         self.keypoint_port = int(keypoint_port) if keypoint_port else None
         self.keypoint_hand = keypoint_hand
+        self.object_port = int(object_port) if object_port else None
 
     def setup(self):
         """Open the socket, check the destination and set up the per-camera / per-joint send logs."""
@@ -191,6 +206,13 @@ class SenderUDP(Actor):
             if self.keypoint_hand not in ("auto", "right", "left"):
                 raise ValueError(f"keypoint_hand must be auto/right/left, not {self.keypoint_hand!r}")
             logger.info(f"3D keypoints ({self.keypoint_hand} hand) -> {resolved_ip}:{self.keypoint_port}")
+
+        # --- snacks / mouth (only when object_port is set) ---
+        self.objects_sent = 0
+        if self.object_port:
+            if not (0 < self.object_port < 65536):
+                raise ValueError(f"Invalid object_port {self.object_port}")
+            logger.info(f"3D objects -> {resolved_ip}:{self.object_port}")
 
         # Percentiles for robust min/max (filters outliers)
         self.min_percentile = 1
@@ -326,6 +348,27 @@ class SenderUDP(Actor):
             except Exception as e:
                 logger.error(f"could not send stim request {req!r}: {e}")
 
+    def _send_objects(self):
+        """Forward every pending ObjectTracker step to object_port (none dropped; see class docstring)."""
+        link = self.links.get("objects_in") if self.object_port else None
+        m = lambda p: [round(float(v) / 1000.0, 5) for v in p]
+        while link is not None:
+            try:
+                msg = link.get_nowait()
+            except Exception:
+                return
+            payload = {
+                "type": "objects", "n": self.objects_sent, "frame": int(msg['frame_num']), "t_send": time.time(),
+                "objects": {c: {str(o['label']): m(o['p3']) for o in v} if isinstance(v, list) else v and m(v['p3'])
+                            for c, v in msg['objects'].items()},
+                "events": [[c, int(label), e, int(f)] for c, f, label, e in msg['events']],
+            }
+            try:
+                self.sock_send.sendto(json.dumps(payload).encode('utf-8'), (self.UDP_IP_send, self.object_port))
+                self.objects_sent += 1
+            except Exception as e:
+                logger.error(f"could not send objects: {e}")
+
     def runStep(self):
         """Poll every wired preds{N}_in slot; send ONLY if at least one camera
         produced a fresh prediction this step."""
@@ -337,6 +380,7 @@ class SenderUDP(Actor):
         if fresh_joints is not None and self.keypoint_port:
             self._send_keypoints(fresh_joints)
         self._send_stims()
+        self._send_objects()
 
         for slot in range(self.max_camera_slots):
             link = self.links.get(f"preds{slot}_in")
@@ -541,6 +585,8 @@ class SenderUDP(Actor):
         logger.info(f"Total UDP packets sent: {self.packet_n}")
         if self.keypoint_port:
             logger.info(f"3D keypoint packets sent: {self.keypoints_sent}")
+        if self.object_port:
+            logger.info(f"object packets sent: {self.objects_sent}")
         logger.info(f"Steps skipped (no fresh data from any camera): {self.skipped_steps}")
         for cam in sorted(self.fresh):
             logger.info(f"Fresh cam{cam} predictions: {sum(self.fresh[cam])} / {len(self.fresh[cam])}")

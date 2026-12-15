@@ -9,7 +9,8 @@ Graph kwargs: model_onnx, classes ({name: {role: track | anchor, score, ...objec
 detector threshold), providers, align_frames, gather_wait_ms, config_overrides (calibration_toml, fps); num_cameras /
 camera_nums come from fes_graph.
 Output (q_out, if wired; VideoScreen3D.objects_in draws it): {frame_num, frame_nums {camera_num: frame},
-objects {class: [{label, p3, n_views, err_px, uv}] or anchor {p3, uv} / None}, counts {class: {visible, hidden, eaten}}},
+objects {class: [{label, p3, n_views, err_px, uv}] or anchor {p3, uv} / None}, counts {class: {visible, hidden, eaten}},
+events [(class, frame, label, new / stitched / hidden / eaten)] of this step},
 uv = {slot: (x, y)} the 3D point projected into every camera, frame px. Saved in the run folder (objects_meta.json names the columns and codes):
   objects_3d.npy      one row per labeled object seen in a step (anchor: label -1): step, frame, class, label, x, y, z, n_views, err_px
   objects_events.npy  step, frame, class, label, event (new / stitched / hidden / eaten)
@@ -112,6 +113,7 @@ class ObjectTracker(Actor):
                     d[:, :2] *= np.asarray(self.calib_sizes[row], float) / self.frame_size   # into calibration pixels
                     dets[c][row] = d
         out = self.tracker.step(dets, frame)
+        events = [(c, f, label, e) for c, tr in self.tracker.trackers.items() for f, label, e in tr.events]
         self._log(out, frame, fnums)
         if self.q_out is not None:
             objects = {c: (None if v is None else dict(p3=v, uv=self._uv(v))) if c in self.tracker.anchors else
@@ -120,7 +122,7 @@ class ObjectTracker(Actor):
             counts = {c: {s: sum(t.state == s for t in tr.tracks if t.label is not None) for s in ('visible', 'hidden', 'eaten')}
                       for c, tr in self.tracker.trackers.items()}
             self.q_out.put({'frame_num': frame, 'frame_nums': {self.camera_nums[s]: int(fnums[s]) for s in slots},
-                            'objects': objects, 'counts': counts})
+                            'objects': objects, 'counts': counts, 'events': events})
         self.step += 1
         if self.step % 300 == 0:
             now = time.perf_counter()

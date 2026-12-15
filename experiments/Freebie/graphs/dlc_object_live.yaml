@@ -1,6 +1,7 @@
 # dlc_live.yaml + ObjectTracker: snacks (labels) and mouth in 3D, drawn on the camera views; hands unchanged.
 # Same cameras and calibration as dlc_live.yaml; the ObjectTracker block is the one of dlc_object_gen.yaml (live: no align_frames).
 # Run: SENDER_UDP_IP=<brand ip> fes-run dlc_object_live.yaml
+# ObjectTracker.q_out -> SenderUDP.objects_in --UDP :11118 snack labels / mouth in 3D + events (see actors/sender_udp.py).
 #
 # DLC two-hand model (detector + pose net, 42 keypoints) on live cameras -> triangulate -> joint angles over UDP.
 #
@@ -88,10 +89,11 @@ actors:
     send_frame_num: true      # true: camera frame number with every packet (needs the rebuilt BRAND vision node)
     method: spawn
     port: 11115
+    object_port: 11118        # snacks + mouth (ObjectTracker.q_out -> objects_in) to BRAND
 
 connections:
   ProcessorBatch3D.q_out: [SenderUDP.joints_in, VideoScreen3D.preds_in]
-  ObjectTracker.q_out: [VideoScreen3D.objects_in]
+  ObjectTracker.q_out: [VideoScreen3D.objects_in, SenderUDP.objects_in]
 
 redis_config:
   port: 6379
