@@ -17,7 +17,20 @@ camera_params:
     BalanceWhiteRed: 1.27
     BalanceWhiteGreen: 1.0
     BalanceWhiteBlue: 3.34
-    
+
+  # External frame sync (docs: Markdown/hardware_sync_setup.md). Arduino Uno, Timer1 60.00 Hz, 1 ms pulses: pin 9 drives one
+  # TRIGGER_IN chain of 4 cameras, pin 10 a chain of 3. The pulse rate sets the frame rate (keep it <= fps above).
+  # enabled: false -> TriggerMode is forced Off so a camera left in trigger mode by an earlier session free-runs again.
+  # A camera can override any key with a `trigger:` block next to its `name`. All keys: actors/hw_trigger.py DEFAULTS.
+  # After a crashed run, `python scripts/trigger_check.py --off` puts every camera back to free-running.
+  trigger:
+    enabled: true
+    source: Line1
+    activation: Rising Edge
+    exposure_mode: Frame Start     # ExposureTime above sets the exposure (2 ms << 16.7 ms period)
+    low_latency: false             # true forces TriggerOverlap Off: every 2nd 60 Hz pulse lands in readout and is dropped -> 30 fps (12-16)
+    strobe: false                  # true: STROBE_OUT is high during exposure (scope / logic analyser check)
+
   capture_stagger:
     enabled: false
     slots: 4
