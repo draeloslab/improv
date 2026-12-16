@@ -242,8 +242,9 @@ class TIS:
             idle = time.time() - self._last_frame_wall
             if not stalled and idle > self.STALL_S:
                 stalled = True
-                logger.error(f"[Camera {self.camera_name}] no frames for {idle:.1f} s (frame {self.frame_num}): "
-                             f"camera disconnected or stalled?")
+                why = ("hardware trigger is on - is the pulse source running and wired to this camera's TRIGGER_IN?"
+                       if getattr(self, 'hw_trigger_on', False) else "camera disconnected or stalled?")
+                logger.error(f"[Camera {self.camera_name}] no frames for {idle:.1f} s (frame {self.frame_num}): {why}")
             elif stalled and idle < 0.5:
                 stalled = False
                 logger.warning(f"[Camera {self.camera_name}] frames again (frame {self.frame_num})")
@@ -273,6 +274,35 @@ class TIS:
                 logger.warning(f"[Camera {self.camera_name}] could not set {name}={value!r}: {error}")
         logger.info(f"[Camera {self.camera_name}] camera settings applied (read back): {applied}")
         return applied
+
+    def enum_entries(self, property_name):
+        """The values an enumeration property accepts (None if it is missing or not an enumeration)."""
+        try:
+            return list(self.source.get_tcam_property(property_name).get_enum_entries())
+        except (GLib.Error, AttributeError):      # missing property / not an enumeration
+            return None
+
+    def apply_trigger(self, cfg):
+        """Put the camera in hardware-trigger mode (cfg: camera_config.yaml `trigger`, see actors/hw_trigger.py).
+        Returns the read-back report; properties the camera rejects are logged, not fatal."""
+        from . import hw_trigger
+        report = hw_trigger.apply(self.set_property, self.get_property, hw_trigger.settings(cfg), self.enum_entries)
+        for row in hw_trigger.failures(report):
+            logger.warning(f"[Camera {self.camera_name}] trigger: {row['name']}={row['wanted']!r} not applied ({row['error']})")
+        mode_ok = any(r['name'] == 'TriggerMode' and r['ok'] for r in report)
+        self.hw_trigger_on = mode_ok
+        logger.info(f"[Camera {self.camera_name}] hardware trigger {'ON' if mode_ok else 'NOT enabled'}: {hw_trigger.summary(report)}")
+        return report
+
+    def release_trigger(self):
+        """Back to free-running capture (the camera keeps TriggerMode across sessions otherwise, and would then wait for pulses forever)."""
+        from . import hw_trigger
+        self.hw_trigger_on = False
+        for name, value in hw_trigger.FREE_RUN:
+            try:
+                self.set_property(name, value)
+            except RuntimeError as error:
+                logger.warning(f"[Camera {self.camera_name}] could not set {name}={value!r}: {error}")
     
     def start_sharing(self):
         """Start putting frames into the store (frames before this are dropped)."""

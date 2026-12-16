@@ -32,8 +32,8 @@ actors:
   ProcessorBatch3D:
     package: actors.processor_batch3d
     class: ProcessorBatch3D
-    pred_active: true
-    triangulate: true
+    pred_active: off
+    triangulate: off
     # align_frames is replay-only: on live cameras it stalls every step on the slowest one
     compute_cores: 4
     config_overrides:

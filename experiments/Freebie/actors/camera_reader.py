@@ -12,7 +12,7 @@ from pathlib import Path
 import yaml
 from improv.actor import ManagedActor
 
-from . import cpu_affinity
+from . import cpu_affinity, hw_trigger
 from .TIS import TIS, SinkFormats
 from .run_paths import get_logger
 
@@ -51,7 +51,11 @@ class CameraReader(ManagedActor):
         self.camera_interface.open_device(camera_config['serial_id'], native['width'], native['height'], self.fps,
                                           SinkFormats.RGB, showvideo=False, out_width=stream['width'],
                                           out_height=stream['height'], max_buffers=int(params.get('appsink_max_buffers', 5)))
-        self._stagger(params.get('capture_stagger') or {})
+        self.trigger_cfg = hw_trigger.merge(params.get('trigger'), camera_config.get('trigger'))
+        if self.trigger_cfg['enabled']:
+            logger.info(f'Camera {self.camera_name}: hardware trigger enabled; capture_stagger skipped')
+        else:
+            self._stagger(params.get('capture_stagger') or {})
 
         if not self.camera_interface.start_pipeline():
             # tcambin "opens" a camera that is not attached; reaching PLAYING is the first real check.
@@ -65,6 +69,12 @@ class CameraReader(ManagedActor):
         settings.update(camera_config.get('settings') or {})
         if settings:
             self.camera_interface.apply_settings(settings)
+        # Last: with TriggerMode On the camera waits for pulses, so ExposureTime etc. must already be in place. In free-run
+        # mode a trigger left On by an earlier session would stall the camera, so it is switched Off explicitly.
+        if self.trigger_cfg['enabled']:
+            self.camera_interface.apply_trigger(self.trigger_cfg)
+        else:
+            self.camera_interface.release_trigger()
 
     def _stagger(self, cfg):
         """Start this camera 1/slots of a frame period after the others (capture_stagger in camera_config.yaml).
@@ -95,5 +105,7 @@ class CameraReader(ManagedActor):
     def stop(self):
         """Stop the pipeline and save the camera's timing logs."""
         if self.camera_interface is not None:
+            if getattr(self, 'trigger_cfg', {}).get('enabled'):
+                self.camera_interface.release_trigger()
             self.camera_interface.stop_pipeline()
         logger.info(f"[Camera {self.camera_name}] CameraReader stopped")
