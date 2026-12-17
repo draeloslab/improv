@@ -10,7 +10,7 @@ import traceback
 import subprocess
 from pathlib import Path
 from improv.actor import ManagedActor, Actor, Signal
-from actors import cpu_affinity
+from actors import cpu_affinity, frame_ring
 from .front_end5 import CameraStreamWidget
 from PyQt5 import QtWidgets
 import os
@@ -142,7 +142,7 @@ class VideoScreen(ManagedActor):
                     break
             frame_id = msg[0]
             if frame_id is not None:
-                frame = self.client.get(frame_id)
+                frame = frame_ring.get(frame_id)
                 try:
                     if not (isinstance(frame, np.ndarray) and len(frame.shape) == 3):
                         frame = cv2.imdecode(frame, cv2.IMREAD_COLOR)

@@ -33,7 +33,8 @@ one call; otherwise they run one by one.
 
 detector_onnx (optional) replaces the SSDLite detector with a box-only YOLO11 hand detector (FESHand21Master
 scripts/export_yolo_det_onnx.py: (B, H, W, 3) uint8 -> (B, 5, N) centre-x, centre-y, w, h in frame px, score; no NMS inside, so it
-can run on TensorRT). All cameras that need detection go through it in one call; NMS is done here (yolo_nms). Everything after the
+can run on TensorRT). The cameras that need detection go through it in one call (a fixed-batch B export: calls of B, the last padded;
+a dynamic-batch export (FESHand21Master export_yolo_det_onnx.py --dynamic): one call for any number). NMS is done here (yolo_nms). Everything after the
 boxes (tracking, filtering, crops, pose) is unchanged. On the FESHand21Master test set its boxes raise RTMPose-m from mAP 74 to ~83.
 """
 import json
@@ -164,7 +165,7 @@ class RTMPoseHands:
             shape = self.yolo.get_inputs()[0].shape
             if (shape[2], shape[1]) != (w, h):
                 raise ValueError(f'YOLO detector input {shape} != frame size {self.frame_size}')
-            self.det_batch = int(shape[0])
+            self.det_batch = shape[0] if isinstance(shape[0], int) else 0     # 0: dynamic batch, every frame in one call
             return
         self.det = ort.InferenceSession(str(models_dir / f'dlc_rtmpose_detector_{w}x{h}.onnx'), providers=det_p)
         found = sorted(models_dir.glob(f'dlc_rtmpose_detector_{w}x{h}_b*.onnx'))
@@ -196,12 +197,14 @@ class RTMPoseHands:
             if f.shape[1::-1] != self.frame_size:
                 raise ValueError(f'frame {f.shape[1::-1]} != exported detector size {self.frame_size}')
         if self.yolo is not None:
-            out, B = [], self.det_batch
+            out, B = [], self.det_batch or len(frames)
             for s in range(0, len(frames), B):
                 chunk = list(frames[s:s + B])
                 det = self.yolo.run(None, {'x': np.stack(chunk + [chunk[0]] * (B - len(chunk)))})[0]
                 self.stats['detector_calls'] += 1
-                out += [yolo_nms(d, self.frame_size) for d in det[:len(chunk)]]
+                # only boxes that can pass det_score: _filter_boxes drops the rest, and in greedy NMS a lower box never removes
+                # a higher one, so the boxes kept are the same (and NMS has far fewer to sort)
+                out += [yolo_nms(d, self.frame_size, score=self.det_score) for d in det[:len(chunk)]]
             return out
         if len(frames) > 1 and self.det_b is not None:
             out, B = [], self.det_batch

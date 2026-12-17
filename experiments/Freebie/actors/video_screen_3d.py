@@ -9,15 +9,14 @@ import logging
 import os
 import queue
 import time
-import traceback
 from pathlib import Path
 
-import cv2
+import cv2  # noqa: F401  (imported before PyQt5 on purpose: see QT_QPA_PLATFORM_PLUGIN_PATH below)
 import numpy as np
 import yaml
 
 from improv.actor import ManagedActor, Actor, Signal
-from . import cpu_affinity
+from . import cpu_affinity, frame_ring
 from .front_end_3d import Camera3DWidget
 
 os.environ['QT_API'] = 'pyqt5'
@@ -72,7 +71,6 @@ class VideoScreen3D(ManagedActor):
     def setup(self):
         """Pin to the E-cores and read the frame size / rate the window refreshes at."""
         cpu_affinity.pin_actor(cpu_affinity.BACKGROUND, label="VideoScreen3D")
-        self._getStoreInterface()
 
         self.stop_program = False
         self.start_program = False
@@ -86,12 +84,10 @@ class VideoScreen3D(ManagedActor):
         self.frame_w = stream_res['width']
         self.frame_h = stream_res['height']
 
-        fps_str = str(camera_params.get('fps', 30))
-        if '/' in fps_str:
-            num, den = fps_str.split('/')
-            self.frame_rate_update = int(int(num) / int(den))
-        else:
-            self.frame_rate_update = int(fps_str)
+        # Window refresh rate: the camera rate, at most 30 Hz. Every refresh pulls the newest frame of every camera out of the
+        # store (7 x 2 MB), so refreshing at 60-120 Hz takes store time from the processor for no visible gain.
+        num, _, den = str(camera_params.get('fps', 30)).partition('/')
+        self.frame_rate_update = min(30, int(float(num) / float(den or 1)))
 
         self.frame_latencies = []
         self.pred_latencies = []
@@ -101,18 +97,8 @@ class VideoScreen3D(ManagedActor):
         logger.info(f"3D Video GUI setup completed, {self.num_cameras} cameras")
 
     def getLastFrames(self):
-        """Newest image for every camera, fetched with ONE store (redis) round trip.
-
-        Returns a list of length num_cameras: the frame, or None for a camera
-        with no new message this tick 
-
-        Links are drained without waiting. The old per-camera get(timeout=3 ms)
-        could block the thread for up to 3 ms x num_cameras every tick when
-        a camera had nothing new.
-
-        This is just speculation. Might not make much of a difference
-
-        """
+        """Newest image for every camera, copied from the cameras' shared-memory rings: a list of length num_cameras, the frame
+        or None for a camera with no new message this tick. Links are drained without waiting."""
         self.videoStarts.append(time.time())
         frame_start = time.perf_counter()
         frames = [None] * self.num_cameras
@@ -126,35 +112,17 @@ class VideoScreen3D(ManagedActor):
             while True:              # newest frame only: one message per tick lets the backlog grow without bound
                 try:
                     msg = link.get_nowait()
-                except Exception:
+                except queue.Empty:
                     break
-            if msg is None:
-                continue
-            try:
+            if msg is not None:
                 frame_ids[camera_id] = msg[0]
-            except Exception:
-                logger.debug(f"camera {camera_id}: malformed frame message {msg!r}")
 
         present = [c for c, fid in enumerate(frame_ids) if fid is not None]
         if not present:
             return frames
 
-        try:
-            fetched = self.client.get_many([frame_ids[c] for c in present])
-        except Exception:
-            logger.debug(f"error getting frames {present}: {traceback.format_exc()}")
-            return frames
-
-        for camera_id, frame in zip(present, fetched):
-            if frame is None:
-                continue
-            try:
-                if not (isinstance(frame, np.ndarray) and frame.ndim == 3):
-                    frame = cv2.imdecode(frame, cv2.IMREAD_COLOR)
-                frames[camera_id] = frame
-            except Exception:
-                logger.debug(f"error decoding frame for camera {camera_id}: "
-                             f"{traceback.format_exc()}")
+        for camera_id, frame in zip(present, frame_ring.get_many([frame_ids[c] for c in present])):
+            frames[camera_id] = frame          # None if it was already overwritten
 
         # One entry per GUI tick (all cameras).
         self.frame_latencies.append(time.perf_counter() - frame_start)
@@ -169,22 +137,17 @@ class VideoScreen3D(ManagedActor):
         falls behind.
         """
         pred_start = time.perf_counter()
-        msg = None
-        try:
-            link = self.links["preds_in"]
-        except KeyError:
+        link = self.links.get("preds_in")
+        if link is None:
             return None
         try:
             msg = link.get(timeout=0.005)
-        except (queue.Empty, KeyError):
-            return None
-        except Exception:
-            logger.debug(f"error getting prediction: {traceback.format_exc()}")
+        except queue.Empty:
             return None
         while True:
             try:
                 msg = link.get_nowait()
-            except Exception:
+            except queue.Empty:
                 break
         self.pred_latencies.append(time.perf_counter() - pred_start)
         return msg
@@ -198,10 +161,7 @@ class VideoScreen3D(ManagedActor):
         """Save the GUI's fetch latencies (viz*.npy)."""
         logger.info(f"{self.name}: Stopping 3D Video GUI")
         self.stop_program = True
-        try:
-            np.save(self.out_folder / "vizframelatencies.npy", self.frame_latencies)
-            np.save(self.out_folder / "vizpredictionslatencies.npy", self.pred_latencies)
-            np.save(self.out_folder / "vizStarts.npy", self.videoStarts)
-            logger.info(f"{self.name}: 3D Video GUI stopped")
-        except Exception:
-            logger.info(f'Could not save latencies: {traceback.format_exc()}')
+        np.save(self.out_folder / "vizframelatencies.npy", self.frame_latencies)
+        np.save(self.out_folder / "vizpredictionslatencies.npy", self.pred_latencies)
+        np.save(self.out_folder / "vizStarts.npy", self.videoStarts)
+        logger.info(f"{self.name}: 3D Video GUI stopped")

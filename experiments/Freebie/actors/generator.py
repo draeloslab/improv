@@ -1,4 +1,5 @@
-"""Generator: plays a recorded video into the store as if it were a live camera (replay graphs, no hardware)."""
+"""Generator: plays a recorded video into a shared-memory frame ring (actors/frame_ring.py) as if it were a live camera (replay
+graphs, no hardware)."""
 import re
 import time
 from pathlib import Path
@@ -9,7 +10,8 @@ import yaml
 from improv.actor import Actor
 
 from . import cpu_affinity
-from .run_paths import get_logger, run_folder
+from .frame_ring import FrameRing
+from .run_paths import get_logger, run_folder, run_id
 
 logger = get_logger(__name__, "generator.log")
 
@@ -44,7 +46,7 @@ def frame_count(path):
 
 
 class Generator(Actor):
-    """Reads a video at its own frame rate (config `fps` if it has none), converts BGR -> RGB and sends [store id, time, frame_num] on q_out.
+    """Reads a video at its own frame rate (config `fps` if it has none), converts BGR -> RGB and sends [frame ref, time, frame_num] on q_out.
 
     Graph kwargs, first match wins:
       session + camera_num   a recorded session, 'YYYY-MM-DD/HHMMSS' (session_video); subfolder: e.g. 'raw'
@@ -93,10 +95,11 @@ class Generator(Actor):
         self.full_latencies = []    # the same plus the pacing sleep
         self.read_latencies = []    # cv2 read
         self.cvt_latencies = []     # cvtColor
-        self.store_put_latencies = []  # client.put
+        self.store_put_latencies = []  # frame -> shared-memory ring (gen_store_put_*: the name the latency notebooks read)
         self.queue_put_latencies = []  # q_out.put
 
         self.own_map, self.own_at, self.last_rgb = None, -1, None
+        self.ring = None             # created with the first frame (its size comes from the video)
         if self.frame_map_path:
             m = np.load(Path(self.frame_map_path).expanduser())
             self.own_map = m['map'][:, list(m['cams']).index(self.camera_num)].astype(int)
@@ -123,6 +126,8 @@ class Generator(Actor):
         """Release the video and save the timing logs (gen_*.npy)."""
         if self.cap:
             self.cap.release()
+        if self.ring is not None:
+            self.ring.close()
         
         np.save(self.out_folder / "gen_timestamps.npy", self.timestamps)
         np.save(self.out_folder / "gen_work_latencies.npy", self.work_latencies)
@@ -192,17 +197,16 @@ class Generator(Actor):
                     self.next_due = now
                 return
 
-            # 3. store put
+            # 3. into the shared-memory ring
             t0 = time.perf_counter()
-            data_id = self.client.put(self.frame)
+            if self.ring is None:
+                self.ring = FrameRing.create(f'{run_id()}_{self.name}', self.frame.shape)
+            data_id = self.ring.put(self.frame)
             self.store_put_latencies.append(time.perf_counter() - t0)
 
             # 4. announce it (frame_num lets align_frames match the same instant across cameras)
             t0 = time.perf_counter()
-            try:
-                self.q_out.put([data_id, frame_start, self.frame_num])
-            except Exception as e:
-                logger.error(f"Generator Exception: {e}")
+            self.q_out.put([data_id, frame_start, self.frame_num])
             self.queue_put_latencies.append(time.perf_counter() - t0)
 
             self.timestamps.append(frame_start)

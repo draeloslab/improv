@@ -16,7 +16,7 @@
 # MASTER GRAPHS (mediapipe_live / dlc_live / mediapipe_gen / dlc_hand_gen: any yaml with a `fes:` block) are expanded
 # first by scripts/fes_graph.py; the resolved graph is kept as <run folder>/graph.yaml. Options for those:
 #   fes-run mediapipe_live.yaml --cameras 0,3,5,6    # camera count/order for this run (physical camera numbers)
-#   fes-run mediapipe_live.yaml --save false         # record raw video? true (default) or false; overrides save_video in the yaml
+#   fes-run mediapipe_live.yaml --save false         # record raw video? true or false; default: save_video in the yaml
 #
 set -uo pipefail
 
@@ -30,9 +30,8 @@ set -uo pipefail
 export MALLOC_MMAP_THRESHOLD_="${MALLOC_MMAP_THRESHOLD_:-33554432}"
 export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:--1}"
 
-# Frames expire from the Redis store after this many seconds (improv/store.py; improv's default is 60).
-# Every consumer takes a frame within milliseconds -- the VideoSavers stream them to disk as they arrive --
-# so 15 s is ample and keeps ~6.5 GB of frames in RAM at 7 cameras instead of ~26 GB.
+# Objects expire from the Redis store after this many seconds (improv/store.py; improv's default is 60). Camera frames no
+# longer go through Redis (shared-memory rings, actors/frame_ring.py), so this only bounds what else an actor puts there.
 export IMPROV_STORE_TTL_S="${IMPROV_STORE_TTL_S:-15}"
 
 FES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -49,7 +48,7 @@ AUTO=0
 CHECKS=1
 DRY_RUN=0
 YAML=""
-SAVE=true
+SAVE=""           # empty: the yaml's save_video decides
 GRAPH_ARGS=()
 
 while [ $# -gt 0 ]; do
@@ -148,7 +147,7 @@ echo "[fes] logs   : $LOG_DIR"
 # A yaml with a `fes:` block is expanded into a plain improv graph in the run folder (cameras, savers, connections).
 if grep -qE '^fes:' "$YAML"; then
     RESOLVED="$RUN_DIR/graph.yaml"
-    [ "$SAVE" = true ] && GRAPH_ARGS+=(--save-video) || GRAPH_ARGS+=(--no-save-video)
+    case "$SAVE" in true) GRAPH_ARGS+=(--save-video) ;; false) GRAPH_ARGS+=(--no-save-video) ;; esac
     python "$FES_DIR/scripts/fes_graph.py" "$YAML" "$RESOLVED" "${GRAPH_ARGS[@]}" \
         || { echo "error: could not expand $YAML" >&2; exit 1; }
     echo "[fes] graph  : $YAML -> $RESOLVED"
@@ -221,6 +220,9 @@ echo
 echo "[fes] setup_realtime on"
 sudo "$FES_DIR/scripts/setup_realtime.sh" on 2>&1 | sed 's/^/  /'
 
+# Frame rings (/dev/shm/fes_*, actors/frame_ring.py) a crashed run left behind: each camera's is ~265 MB of RAM.
+rm -f /dev/shm/fes_*
+
 echo
 echo "[fes] improv cleanup"
 # `improv cleanup` prompts "Is that okay [y/N]?" with no non-interactive flag.
@@ -229,11 +231,19 @@ printf 'y\n' | improv cleanup 2>&1 | sed 's/^/  /'
 # ----------------------------------------------------------------------- run
 
 echo
-echo "[fes] CPUs: $FES_CPUS"
+# improv itself, Redis and the ~35 link (multiprocessing.Manager) processes do no latency-critical work: start them on the
+# E-cores, so they never land on the processor's or the cameras' P-cores. Every actor re-pins itself at the top of its
+# setup (actors/cpu_affinity.py), which works from any starting set. FES_LAUNCH_CPUS overrides; no E-cores -> FES_CPUS.
+LAUNCH_CPUS="${FES_LAUNCH_CPUS:-$(python -c "
+import sys; sys.path.insert(0, '$FES_DIR')
+from actors.cpu_affinity import topology
+print(','.join(map(str, topology()[1])))")}"
+LAUNCH_CPUS="${LAUNCH_CPUS:-$FES_CPUS}"
+echo "[fes] CPUs: $FES_CPUS (improv, Redis and links start on $LAUNCH_CPUS; actors pin themselves)"
 
 if [ "$AUTO" -eq 1 ]; then
     echo "[fes] launching $YAML (headless)"
-    taskset -c "$FES_CPUS" python "$FES_DIR/scripts/improv_drive.py" \
+    taskset -c "$LAUNCH_CPUS" python "$FES_DIR/scripts/improv_drive.py" \
         --config "$YAML" \
         --actor-path "$FES_DIR" \
         --logfile "$GLOBAL_LOG" \
@@ -242,7 +252,7 @@ if [ "$AUTO" -eq 1 ]; then
 else
     echo "[fes] launching $YAML"
     echo "[fes] in the improv console: setup -> (wait for ready) -> run -> stop -> quit"
-    taskset -c "$FES_CPUS" improv run -a "$FES_DIR" -f "$GLOBAL_LOG" "$YAML"
+    taskset -c "$LAUNCH_CPUS" improv run -a "$FES_DIR" -f "$GLOBAL_LOG" "$YAML"
     status=$?
 fi
 

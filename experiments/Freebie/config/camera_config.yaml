@@ -31,18 +31,14 @@ camera_params:
     low_latency: false             # true forces TriggerOverlap Off: every 2nd 60 Hz pulse lands in readout and is dropped -> 30 fps (12-16)
     strobe: false                  # true: STROBE_OUT is high during exposure (scope / logic analyser check)
 
-  capture_stagger:
-    enabled: false
-    slots: 4
-    lead_seconds: 2.0
-
+# flip: true = mounted upside down, every frame is rotated 180 degrees (actors/TIS.py). The calibrations are of the rotated frames.
 active_cameras:
   - camera: {name: "top",          serial_id: "49320579-aravis"} #0
   - camera: {name: "bottom_left",  serial_id: "45324224-aravis"} #1
-  - camera: {name: "front_left",   serial_id: "45324225-aravis"} #2
-  - camera: {name: "front_right",  serial_id: "14624029-aravis"} #3
-  - camera: {name: "back_left",    serial_id: "25625241-aravis"} #4
+  - camera: {name: "front_left",   serial_id: "45324225-aravis", flip: true} #2
+  - camera: {name: "front_right",  serial_id: "14624029-aravis", flip: true} #3
+  - camera: {name: "back_left",    serial_id: "25625241-aravis", flip: true} #4
   - camera: {name: "bottom_right", serial_id: "25625243-aravis"} #5
-  - camera: {name: "back_right",   serial_id: "25625242-aravis"} #6
+  - camera: {name: "back_right",   serial_id: "25625242-aravis", flip: true} #6
 
-# Spare camera, not wired:  {name: "back_right", serial_id: "45324230-aravis"}
+# Spare camera, not wired:  {name: "back_right", serial_id: "45324230-aravis", flip: true}

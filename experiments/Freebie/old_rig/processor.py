@@ -24,7 +24,7 @@ from improv.actor import Actor
 from deeplabcut.pose_estimation_pytorch.config import read_config_as_dict
 from deeplabcut.pose_estimation_pytorch.apis.utils import get_inference_runners
 from actors.kalmanfilter import KalmanFilterPredictor
-from actors import cpu_affinity
+from actors import cpu_affinity, frame_ring
 from improv.store import ObjectNotFoundError
 
 from actors.run_paths import get_logger, run_folder
@@ -298,7 +298,7 @@ class Processor(Actor):
                 try:
                     # --- Step 2: Store get ---
                     t0 = time.perf_counter()
-                    frame = self.client.get(frame_id)
+                    frame = frame_ring.get(frame_id)
                     if isinstance(frame, np.ndarray) and len(frame.shape) == 3:
                         pass
                     else:

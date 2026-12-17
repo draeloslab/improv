@@ -26,12 +26,6 @@ sys.path.insert(0, str(FREEBIE))
 from actors import hw_trigger                       # noqa: E402
 
 
-class _Sink:
-    """Stands in for the improv store client: frames are dropped, only the timestamps matter."""
-    def put(self, _frame):
-        return 0
-
-
 def load():
     with open(FREEBIE / 'config' / 'camera_config.yaml') as f:
         return yaml.safe_load(f)
@@ -43,7 +37,7 @@ def open_cameras(config, which):
     cams = []
     for n in which:
         cc = config['active_cameras'][n]['camera']
-        cam = TIS(cc['name'], _Sink(), queue.Queue())
+        cam = TIS(cc['name'], queue.Queue())
         # small stream = cheap; the capture mode (960x720 crop) is what the real run uses
         cam.open_device(cc['serial_id'], params['resolution']['width'], params['resolution']['height'], params['fps'],
                         SinkFormats.RGB, showvideo=False, max_buffers=1)

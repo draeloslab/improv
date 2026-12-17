@@ -1,8 +1,8 @@
-"""TIS: a GStreamer pipeline for one The Imaging Source camera (tiscamera's tcambin), feeding the improv store.
+"""TIS: a GStreamer pipeline for one The Imaging Source camera (tiscamera's tcambin), feeding a shared-memory frame ring.
 
 Pipeline: tcambin ! videoconvert ! capsfilter (native size, RGB) ! videoscale ! capsfilter (stream size) ! queue ! appsink.
-Every frame that reaches appsink is copied out of the GStreamer buffer into a numpy array (no encode), put in the store and announced on q_out
-as [store id, camera_start, frame_num, capture_time, camera_time]:
+Every frame that reaches appsink is copied into the camera's shared-memory frame ring (actors/frame_ring.py; rotated 180 degrees
+on the way for a camera with flip) and announced on q_out as [frame ref, camera_start, frame_num, capture_time, camera_time]:
   camera_start  time.time() when the Python callback got the frame (start of the reported end-to-end latency)
   frame_num     this camera's frame counter
   capture_time  wall-clock time of the frame: the camera's own clock moved onto the host clock (tcam statistics);
@@ -24,7 +24,8 @@ gi.require_version("Tcam", "1.0")
 from gi.repository import GLib, Gst, Tcam  # noqa: E402,F401  (Tcam registers tcambin's properties)
 
 from . import tcam_stats  # noqa: E402
-from .run_paths import get_logger, run_folder  # noqa: E402
+from .frame_ring import FrameRing  # noqa: E402
+from .run_paths import get_logger, run_folder, run_id  # noqa: E402
 
 logger = get_logger(__name__, "camera_reader.log")
 
@@ -39,18 +40,13 @@ class SinkFormats(Enum):
 class TIS:
     """One camera: open, configure, start/stop the pipeline, and publish frames from the appsink callback."""
 
-    def __init__(self, camera_name, client, q_out):
-        """camera_name labels logs and output files; client is the improv store client; q_out the frame queue."""
-        try:
-            if not Gst.is_initialized():
-                Gst.init(())  # Usually better to call in the main function.
-        except gi.overrides.Gst.NotInitialized:
-            # Older gst-python overrides seem to have a bug where Gst needs to
-            # already be initialized to call Gst.is_initialized
-            Gst.init(())
-
+    def __init__(self, camera_name, q_out, flip=False):
+        """camera_name labels logs, output files and the frame ring; q_out the frame queue.
+        flip: rotate every frame 180 degrees (camera mounted upside down; camera_config.yaml `flip: true`)."""
+        Gst.init(None)       # no-op if already initialised
         self.camera_name = camera_name
-        self.client = client
+        self.flip = bool(flip)
+        self.ring = None                 # the shared-memory frame ring, from start_sharing on
         self.q_out = q_out
         self.sharing_on = False
         self.pipeline = self.source = self.appsink = None
@@ -66,98 +62,32 @@ class TIS:
         self.hwFrameCounts = []          # tcam frame counter per frame (TIShwframe_*)
         self._clock_diffs = deque(maxlen=600)   # host - camera clock over the last 10 s
         self.frameNums = []              # frame_num this frame was given (TISframe_*): row i of TISstarts/TIScapture/TISsent
-        self.frameSent = []              # True once the frame was announced on q_out; False if the store put failed (TISsent_*)
+        self.frameSent = []              # True once the frame was announced on q_out; False if q_out was gone (shutdown) (TISsent_*)
         self.convert_latencies = []      # GStreamer buffer -> numpy view
-        self.store_put_latencies = []    # client.put
+        self.store_put_latencies = []    # frame -> shared-memory ring (TIS_store_put_*: the name the latency notebooks read)
         self.queue_put_latencies = []    # q_out.put
         self.out_folder = run_folder()
-        self._vertically_flipped_cameras = {
-            "front_left",
-            "front_right",
-            "back_left",
-            "back_right",
-        }
 
-    def open_device(self, serial,
-                    width, height,
-                    framerate,
-                    sinkformat: SinkFormats,
-                    showvideo: bool,
-                    conversion: str = "",
-                    out_width: int = None,
-                    out_height: int = None,
-                    max_buffers: int = 5):
-        ''' Initialize a camera.
-        :param serial: Serial number of the camera to be used.
-        :param width: Width of the wanted video format (native capture)
-        :param height: Height of the wanted video format (native capture)
-        :param framerate: Frame rate of the wanted video format
-        :param sinkformat: Color format to use for the sink
-        :param showvideo: Whether to always open a live video preview
-        :param conversion: Optional pipeline string to add a conversion before the appsink
-        :param out_width: If given, GStreamer downscales to this width before appsink
-            (defaults to `width`, i.e. no scaling)
-        :param out_height: If given, GStreamer downscales to this height before appsink
-            (defaults to `height`, i.e. no scaling)
-        :param max_buffers: appsink queue depth. 5 tolerates a briefly stalled reader (use it
-            when recording, so no frame is lost). 1 delivers only the newest frame, which keeps
-            the per-camera latency the same across cameras (use it for live tracking).
-        :return: none
-        '''
-        if serial is None:
-            raise RuntimeError("No serial number given on device initialization")
-
-        self.serialnumber = serial
-        self.width = width
-        self.height = height
-        self.framerate = framerate
-        self.sinkformat = sinkformat
-        # Output dimensions delivered to __on_new_buffer / the numpy array.
-        # Cached once here instead of being re-queried from GObject caps on
-        # every single frame (see __convert_to_numpy).
-        self.out_width = out_width if out_width is not None else width
-        self.out_height = out_height if out_height is not None else height
-        self.max_buffers = int(max_buffers)
-
-        if self.sinkformat == SinkFormats.GRAY8:
-            self.bpp = 1
-        elif self.sinkformat == SinkFormats.RGB:
-            self.bpp = 3
-        elif self.sinkformat == SinkFormats.BGRx:
-            self.bpp = 4
-
-        self._create_pipeline(conversion, showvideo)
-        self.source.set_property("serial", self.serialnumber)
-        self.pipeline.set_state(Gst.State.READY)
-        self.pipeline.get_state(40000000)
-
-    def _create_pipeline(self, conversion: str, showvideo: bool):
-        """Build the GStreamer pipeline (downscaling happens here, in C, not in Python) and hook up the appsink."""
-        if conversion and not conversion.strip().endswith("!"):
-            conversion += " !"
-        p = 'tcambin name=source ! videoconvert ! capsfilter name=caps'
-        # Downscale in GStreamer (C, off the Python critical path) instead of
-        # decoding a full-res JPEG and cv2.resize-ing it in the processor.
-        # When out_width/out_height == width/height this is a same-size
-        # negotiation and effectively a no-op.
-        p += ' ! videoscale ! capsfilter name=caps_out'
-
+    def open_device(self, serial, width, height, framerate, sinkformat: SinkFormats, showvideo=False,
+                    out_width=None, out_height=None, max_buffers=5):
+        """Open camera `serial` at width x height (native capture) and framerate, delivering sinkformat frames, downscaled
+        in GStreamer to out_width x out_height if given. max_buffers: appsink queue depth (1 = only the newest frame,
+        the same latency on every camera; 5 tolerates a briefly stalled reader). showvideo is not supported (kept so old
+        callers passing showvideo=False still work)."""
         if showvideo:
-            p += " ! tee name=t"
-            p += " t. ! queue ! videoconvert ! ximagesink"
-            p += f" t. ! queue ! appsink name=sink"
-        else:
-            p += f" ! queue ! appsink name=sink"
+            raise ValueError("showvideo is not supported")
+        self.serialnumber = serial
+        self.width, self.height, self.framerate, self.sinkformat = width, height, framerate, sinkformat
+        # Output size of every frame, fixed by the caps_out capsfilter (looked up once, not per frame)
+        self.out_width = out_width or width
+        self.out_height = out_height or height
+        self.max_buffers = int(max_buffers)
+        self.bpp = {SinkFormats.GRAY8: 1, SinkFormats.RGB: 3, SinkFormats.BGRx: 4}[sinkformat]
 
+        # tcambin -> RGB at native size -> downscale (in C, a no-op at equal size) -> appsink
+        p = 'tcambin name=source ! videoconvert ! capsfilter name=caps ! videoscale ! capsfilter name=caps_out ! queue ! appsink name=sink'
         logger.info(f'\tPipeline starting command: {p}')
-
-        try:
-            self.pipeline = Gst.parse_launch(p)
-        except GLib.Error as error:
-            logger.info("Error creating pipeline: {0}".format(error))
-            raise
-
-        # Quere the source module.
+        self.pipeline = Gst.parse_launch(p)
         self.source = self.pipeline.get_by_name("source")
 
         # The camera statistics ride on tcambin's output buffer and are dropped by videoconvert / videoscale, so they are read
@@ -165,7 +95,6 @@ class TIS:
         self._stats_by_pts = {}
         self.source.get_static_pad('src').add_probe(Gst.PadProbeType.BUFFER, self._keep_stats)
 
-        # Query a pointer to the appsink, so we can assign the callback function.
         appsink = self.pipeline.get_by_name("sink")
         appsink.set_property("max-buffers", self.max_buffers)
         appsink.set_property("drop", True)
@@ -173,6 +102,10 @@ class TIS:
         appsink.set_property("enable-last-sample", True)
         appsink.connect('new-sample', self.__on_new_buffer)
         self.appsink = appsink
+
+        self.source.set_property("serial", self.serialnumber)
+        self.pipeline.set_state(Gst.State.READY)
+        self.pipeline.get_state(40000000)
 
     def _keep_stats(self, _pad, info):
         buf = info.get_buffer()
@@ -225,13 +158,9 @@ class TIS:
         # sampled once, here. This is the time the frame reached the driver, which
         # is far closer to the exposure than time.time() at the moment Python pulls
         # the frame (that one includes the appsink queue wait).
-        try:
-            clock = self.pipeline.get_clock()
-            self._clock_offset = time.time() - clock.get_time() / 1e9
-            self._base_time = self.pipeline.get_base_time()
-        except Exception as error:
-            logger.warning(f"[Camera {self.camera_name}] no pipeline clock, capture times disabled: {error}")
-            self._clock_offset = None
+        clock = self.pipeline.get_clock()          # a PLAYING pipeline always has one
+        self._clock_offset = time.time() - clock.get_time() / 1e9
+        self._base_time = self.pipeline.get_base_time()
 
         self._last_frame_wall = time.time()
         self._watch_stop = threading.Event()
@@ -272,8 +201,6 @@ class TIS:
 
     def _capture_time(self, buf):
         """Wall-clock time this buffer was captured, or None if the buffer has no timestamp."""
-        if getattr(self, "_clock_offset", None) is None:
-            return None
         pts = buf.pts
         if pts is None or pts == Gst.CLOCK_TIME_NONE:
             return None
@@ -291,7 +218,7 @@ class TIS:
             try:
                 self.set_property(name, value)
                 applied[name] = self.get_property(name)
-            except Exception as error:
+            except RuntimeError as error:
                 logger.warning(f"[Camera {self.camera_name}] could not set {name}={value!r}: {error}")
         logger.info(f"[Camera {self.camera_name}] camera settings applied (read back): {applied}")
         return applied
@@ -326,7 +253,8 @@ class TIS:
                 logger.warning(f"[Camera {self.camera_name}] could not set {name}={value!r}: {error}")
     
     def start_sharing(self):
-        """Start putting frames into the store (frames before this are dropped)."""
+        """Create the frame ring and start sharing frames (frames before this are dropped)."""
+        self.ring = FrameRing.create(f'{run_id()}_{self.camera_name}', (self.out_height, self.out_width, self.bpp))
         self.sharing_on = True
 
         self.total_start_time = time.perf_counter()
@@ -338,7 +266,7 @@ class TIS:
         self.max_delay = 0
     
     def __on_new_buffer(self, appsink):
-        """appsink callback, once per frame: numpy view -> store -> q_out, with timing."""
+        """appsink callback, once per frame: numpy view -> frame ring -> q_out, with timing."""
         frame_time = time.perf_counter()
 
         sample = appsink.get_property('last-sample')
@@ -365,16 +293,14 @@ class TIS:
             # 1. GStreamer buffer -> numpy (already at stream size; sizes cached in open_device)
             t0 = time.perf_counter()
             frame = self.__convert_to_numpy(buf.extract_dup(0, buf.get_size()))
-            if self.camera_name in self._vertically_flipped_cameras:
-                # Flip vertically so image top becomes bottom for these mounts.
-                frame = np.flip(frame, axis=[0,1]).copy()
             self.convert_latencies.append(time.perf_counter() - t0)
 
+            # 2. into the shared-memory ring (flip: rotated 180 degrees while copying, the same pixels as np.flip(axis=[0, 1]))
+            t0 = time.perf_counter()
+            data_id = self.ring.put(frame, flip=self.flip)
+            self.store_put_latencies.append(time.perf_counter() - t0)
+
             try:
-                # 2. store put
-                t0 = time.perf_counter()
-                data_id = self.client.put(frame)
-                self.store_put_latencies.append(time.perf_counter() - t0)
 
                 # 3. announce it (frame_num lets other actors match frames across logs)
                 t0 = time.perf_counter()
@@ -394,8 +320,8 @@ class TIS:
                 self.total_frame_count += 1
                 self.frame_num += 1
 
-            except Exception as e:
-                logger.warning(f"[Camera {self.camera_name}] Could not put frame in the store | {e}")
+            except (OSError, EOFError) as e:      # the link's manager process is gone (shutdown)
+                logger.warning(f"[Camera {self.camera_name}] Could not announce frame | {e}")
 
             if self.frame_count % 600 == 0 and self.frame_count > 0:
                 total_time = time.perf_counter() - self.start_time
@@ -410,14 +336,8 @@ class TIS:
         return Gst.FlowReturn.OK
 
     def __convert_to_numpy(self, data):
-        ''' Convert a GStreamer sample to a numpy array.
-            Dimensions come from self.out_height/self.out_width/self.bpp, cached
-            once in open_device() -- the frame is always negotiated to exactly
-            that size by the caps_out capsfilter, so there is nothing to look up
-            per-frame. (Previously queried via caps.get_structure(0).get_value(),
-            which was ~1.9 ms of GObject introspection per frame.)
-            Adapted from https://gist.github.com/cbenhagen/76b24573fa63e7492fb6#file-gst-appsink-opencv-py-L34
-        '''
+        """Frame bytes -> (out_height, out_width, bpp) uint8 view (sizes cached in open_device: ~1.9 ms per frame saved
+        over asking GObject for the caps every frame)."""
         return np.ndarray((self.out_height, self.out_width, self.bpp), buffer=data, dtype=np.uint8)
     
     def stop_pipeline(self):
@@ -430,6 +350,8 @@ class TIS:
         self.pipeline.set_state(Gst.State.PAUSED)
         self.pipeline.set_state(Gst.State.READY)
         self.pipeline.set_state(Gst.State.NULL)
+        if self.ring is not None:
+            self.ring.close()
 
         if hasattr(self, 'total_start_time'):
             recording_duration = stop_time - self.total_start_time
@@ -448,66 +370,22 @@ class TIS:
         np.save(self.out_folder / f"TIScapture_{self.camera_name}.npy", self.captureTimes)
         np.save(self.out_folder / f"TIScamtime_{self.camera_name}.npy", self.cameraTimes)
         np.save(self.out_folder / f"TIShwframe_{self.camera_name}.npy", np.asarray(self.hwFrameCounts, dtype=np.int64))
-        # frame_num and sent flag of every row of TISstarts / TIScapture (a failed store put leaves frame_num unused, so it repeats)
+        # frame_num and sent flag of every row of TISstarts / TIScapture (a frame that could not be announced leaves frame_num unused, so it repeats)
         np.save(self.out_folder / f"TISframe_{self.camera_name}.npy", np.asarray(self.frameNums, dtype=np.int64))
         np.save(self.out_folder / f"TISsent_{self.camera_name}.npy", np.asarray(self.frameSent, dtype=bool))
 
         logger.info(f"TIS latencies saved to {self.out_folder}")
 
-    def get_source(self):
-        '''
-        Return the source element of the pipeline.
-        '''
-        return self.source
-
-    def list_properties(self):
-        """Print every tcam property the camera exposes (display name and property name)."""
-        property_names = self.source.get_tcam_property_names()
-
-        for name in property_names:
-            try:
-                base = self.source.get_tcam_property(name)
-                print("{}\t{}".format(base.get_display_name(),
-                                      name))
-            except Exception as error:
-                raise RuntimeError(f"Failed to get property '{name}'") from error
-
     def get_property(self, property_name):
-        """
-        Return the value of the passed property.
-        If something fails an
-        exception is thrown.
-        :param property_name: Name of the property to set
-        :return: Current value of the property
-        """
+        """Current value of a tcam property; RuntimeError if the camera does not have it or refuses."""
         try:
-            baseproperty = self.source.get_tcam_property(property_name)
-            val = baseproperty.get_value()
-            return val
-        except Exception as error:
+            return self.source.get_tcam_property(property_name).get_value()
+        except (GLib.Error, AttributeError) as error:
             raise RuntimeError(f"Failed to get property '{property_name}'") from error
 
     def set_property(self, property_name, value):
-        '''
-        Pass a new value to a camera property. If something fails an
-        exception is thrown.
-        :param property_name: Name of the property to set
-        :param value: Property value. Can be of type int, float, string and boolean
-        '''
+        """Set a tcam property (int, float, str or bool); RuntimeError if the camera does not have it or refuses."""
         try:
-            baseproperty = self.source.get_tcam_property(property_name)
-            baseproperty.set_value(value)
-        except Exception as error:
+            self.source.get_tcam_property(property_name).set_value(value)
+        except (GLib.Error, AttributeError, TypeError) as error:
             raise RuntimeError(f"Failed to set property '{property_name}'") from error
-
-    def execute_command(self, property_name):
-        '''
-        Execute a command property like Software Trigger
-        If something fails an exception is thrown.
-        :param property_name: Name of the property to set
-        '''
-        try:
-            baseproperty = self.source.get_tcam_property(property_name)
-            baseproperty.set_command()
-        except Exception as error:
-            raise RuntimeError(f"Failed to execute '{property_name}'") from error
