@@ -21,8 +21,8 @@
 
 fes:
   source: live
-  cameras: [0, 1, 2, 4, 5]
-  record_only: [3, 6]
+  cameras: [0, 1, 2, 3, 4, 5, 6]
+  record_only: 
   save_video: true
 
 actors:
@@ -32,7 +32,7 @@ actors:
   ProcessorBatch3D:
     package: actors.processor_batch3d
     class: ProcessorBatch3D
-    pred_active: off
+    pred_active: false
     triangulate: off
     # align_frames is replay-only: on live cameras it stalls every step on the slowest one
     compute_cores: 4
@@ -61,7 +61,7 @@ actors:
                                            # leftmost: left}: it named 230 of 231 hand-labelled October pairs the wrong way round
       triangulation_method: dlt                     # equal-weight DLT: the likelihood-weighted one gave 2.7x more joint-angle jitter and no better held-out accuracy
       calibration_toml: 'calibration/2026-12-09_103000/calibration.toml'
-      camera_nums: [0, 1, 2, 4, 5]
+      camera_nums: [0, 1, 2,3, 4, 5,6]
     method: spawn
 
 

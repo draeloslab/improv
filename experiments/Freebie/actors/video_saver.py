@@ -76,6 +76,7 @@ class VideoSaver(ManagedActor):
             self.write_queue.put(frame)
             # camera capture time of THIS video frame (msg = [id, camera_start, frame_num, capture_time]); row k = mp4 frame k
             self.capture_times.append(msg[3] if len(msg) > 3 and msg[3] is not None else np.nan)
+            self.camera_times.append(msg[4] if len(msg) > 4 else np.nan)     # camera clock: the trigger pulse of this frame
             self.total_frames += 1
             self.frame_count += 1
             if self.frame_count % 900 == 0:
@@ -146,7 +147,8 @@ class VideoSaver(ManagedActor):
 
         self.latencies = []           # per frame: store get + hand-off to the writer (s)
         self.start_times = []         # per frame: wall time it was taken off q_in
-        self.capture_times = []       # per WRITTEN frame: camera capture time (TIS buffer timestamp, wall clock)
+        self.capture_times = []       # per WRITTEN frame: capture time (wall clock, see actors/TIS.py)
+        self.camera_times = []        # per WRITTEN frame: the camera's own clock, s
         self.out_folder = run_folder()
         logger.info(f"Latency Output folder set to {self.out_folder}")
 
@@ -197,6 +199,7 @@ class VideoSaver(ManagedActor):
         np.save(self.out_folder / f"saverlatencies_cam_{self.camera_num}.npy", self.latencies)
         np.save(self.out_folder / f"saverstarts_cam_{self.camera_num}.npy", self.start_times)
         np.save(self.out_folder / f"saver_capture_cam_{self.camera_num}.npy", np.asarray(self.capture_times, float))
+        np.save(self.out_folder / f"saver_camtime_cam_{self.camera_num}.npy", np.asarray(self.camera_times, float))
         logger.info(f"[Camera {self.camera_name}] Latencies saved to {self.out_folder}")
 
         self.wait_conversion_process()

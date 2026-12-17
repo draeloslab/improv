@@ -2,15 +2,18 @@
 
 Pipeline: tcambin ! videoconvert ! capsfilter (native size, RGB) ! videoscale ! capsfilter (stream size) ! queue ! appsink.
 Every frame that reaches appsink is copied out of the GStreamer buffer into a numpy array (no encode), put in the store and announced on q_out
-as [store id, camera_start, frame_num, capture_time]:
+as [store id, camera_start, frame_num, capture_time, camera_time]:
   camera_start  time.time() when the Python callback got the frame (start of the reported end-to-end latency)
   frame_num     this camera's frame counter
-  capture_time  the buffer's GStreamer timestamp mapped to wall-clock time (when the frame reached the driver)
+  capture_time  wall-clock time of the frame: the camera's own clock moved onto the host clock (tcam statistics);
+                without them, the buffer's GStreamer timestamp (when the frame reached the driver)
+  camera_time   the camera's own clock, s (which trigger pulse the frame belongs to); NaN without tcam statistics
 
 Needs tiscamera, GStreamer and its Python bindings (python3-gst-1.0, pycairo, PyGObject).
 """
 import threading
 import time
+from collections import deque
 from enum import Enum
 
 import gi
@@ -20,6 +23,7 @@ gi.require_version("Gst", "1.0")
 gi.require_version("Tcam", "1.0")
 from gi.repository import GLib, Gst, Tcam  # noqa: E402,F401  (Tcam registers tcambin's properties)
 
+from . import tcam_stats  # noqa: E402
 from .run_paths import get_logger, run_folder  # noqa: E402
 
 logger = get_logger(__name__, "camera_reader.log")
@@ -57,7 +61,10 @@ class TIS:
         self.camera_latencies = []       # callback start -> frame announced on q_out (TISlatencies_*)
         self.camera_latenciesFull = []   # the whole callback, including frames dropped before the run started
         self.cameraStarts = []           # camera_start per frame (TISstarts_*)
-        self.captureTimes = []           # capture_time per frame, NaN without a buffer timestamp (TIScapture_*)
+        self.captureTimes = []           # host capture_time per frame, NaN without a buffer timestamp (TIScapture_*)
+        self.cameraTimes = []            # the camera's own clock per frame, s (TIScamtime_*); NaN without tcam statistics
+        self.hwFrameCounts = []          # tcam frame counter per frame (TIShwframe_*)
+        self._clock_diffs = deque(maxlen=600)   # host - camera clock over the last 10 s
         self.frameNums = []              # frame_num this frame was given (TISframe_*): row i of TISstarts/TIScapture/TISsent
         self.frameSent = []              # True once the frame was announced on q_out; False if the store put failed (TISsent_*)
         self.convert_latencies = []      # GStreamer buffer -> numpy view
@@ -153,6 +160,11 @@ class TIS:
         # Quere the source module.
         self.source = self.pipeline.get_by_name("source")
 
+        # The camera statistics ride on tcambin's output buffer and are dropped by videoconvert / videoscale, so they are read
+        # there and looked up by the buffer timestamp (which the converters keep) when the frame reaches the appsink.
+        self._stats_by_pts = {}
+        self.source.get_static_pad('src').add_probe(Gst.PadProbeType.BUFFER, self._keep_stats)
+
         # Query a pointer to the appsink, so we can assign the callback function.
         appsink = self.pipeline.get_by_name("sink")
         appsink.set_property("max-buffers", self.max_buffers)
@@ -161,6 +173,15 @@ class TIS:
         appsink.set_property("enable-last-sample", True)
         appsink.connect('new-sample', self.__on_new_buffer)
         self.appsink = appsink
+
+    def _keep_stats(self, _pad, info):
+        buf = info.get_buffer()
+        stats = tcam_stats.read(buf)
+        if stats:
+            self._stats_by_pts[buf.pts] = stats
+            if len(self._stats_by_pts) > 120:               # frames the appsink dropped are never looked up
+                del self._stats_by_pts[next(iter(self._stats_by_pts))]
+        return Gst.PadProbeReturn.OK
 
     def _setcaps(self):
         """
@@ -331,6 +352,15 @@ class TIS:
             self.frameSent.append(False)
             capture_time = self._capture_time(buf)
             self.captureTimes.append(capture_time if capture_time is not None else float('nan'))
+            # The camera clock identifies the trigger pulse; the host stamp jitters by ms under load. What is sent on is
+            # the camera time moved onto the host clock, so frames of one pulse carry (nearly) equal times on all cameras.
+            stats = self._stats_by_pts.get(buf.pts)
+            camera_time = stats[0] / 1e9 if stats else float('nan')
+            self.cameraTimes.append(camera_time)
+            self.hwFrameCounts.append(stats[1] if stats else -1)
+            if stats and capture_time is not None:
+                self._clock_diffs.append(capture_time - camera_time)
+                capture_time = camera_time + float(np.median(self._clock_diffs))
 
             # 1. GStreamer buffer -> numpy (already at stream size; sizes cached in open_device)
             t0 = time.perf_counter()
@@ -348,7 +378,7 @@ class TIS:
 
                 # 3. announce it (frame_num lets other actors match frames across logs)
                 t0 = time.perf_counter()
-                self.q_out.put([data_id, camera_start, self.frame_num, capture_time])
+                self.q_out.put([data_id, camera_start, self.frame_num, capture_time, camera_time])
                 self.queue_put_latencies.append(time.perf_counter() - t0)
                 self.frameSent[-1] = True
 
@@ -416,6 +446,8 @@ class TIS:
         np.save(self.out_folder / f"TIS_store_put_{self.camera_name}.npy", self.store_put_latencies)
         np.save(self.out_folder / f"TIS_queue_put_{self.camera_name}.npy", self.queue_put_latencies)
         np.save(self.out_folder / f"TIScapture_{self.camera_name}.npy", self.captureTimes)
+        np.save(self.out_folder / f"TIScamtime_{self.camera_name}.npy", self.cameraTimes)
+        np.save(self.out_folder / f"TIShwframe_{self.camera_name}.npy", np.asarray(self.hwFrameCounts, dtype=np.int64))
         # frame_num and sent flag of every row of TISstarts / TIScapture (a failed store put leaves frame_num unused, so it repeats)
         np.save(self.out_folder / f"TISframe_{self.camera_name}.npy", np.asarray(self.frameNums, dtype=np.int64))
         np.save(self.out_folder / f"TISsent_{self.camera_name}.npy", np.asarray(self.frameSent, dtype=bool))

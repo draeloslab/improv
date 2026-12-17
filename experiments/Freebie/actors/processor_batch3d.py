@@ -34,6 +34,8 @@ Joint angles are the same bone-to-bone angle dlc2kinematics computes, vectorised
 import json
 import os
 import faulthandler
+import queue
+from collections import deque
 # Limit numpy/BLAS threading to avoid contention with PyTorch in multiprocessing
 os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
@@ -230,6 +232,9 @@ class ProcessorBatch3D(Actor):
         # every camera). Needs sources whose frame_num counts the same video frame
         # (actors.generator); free-running cameras' counters are not comparable.
         self.align_frames = bool(kwargs.get('align_frames', False))
+        # Live, hardware-triggered cameras: a step takes the frames of ONE trigger pulse (see _gather_synced).
+        # None = on when camera_config.yaml camera_params.trigger is enabled.
+        self.sync_by_time = kwargs.get('sync_by_time')
         # Live cameras: how long a step waits, after its first frame, for the other cameras' frames (ms). The
         # cameras free-run up to a whole frame out of phase, so the wait must cover a
         # frame period: with 12 ms and the fast ONNX engine, steps alternated between one camera and the other (36-55%
@@ -239,6 +244,7 @@ class ProcessorBatch3D(Actor):
         self._fbuf = {}
         self._fseen = {}     # slot -> wall time its last message arrived
         self._last_target = -1
+        self._last_pulse_time = -1.0
         # P-cores to claim (default: one per camera). More helps mediapipe a little
         # (4 cams: 31.7 ms on 4 cores, 29.2 on 7); E-cores make it slower.
         self.compute_cores = kwargs.get('compute_cores', None)
@@ -253,6 +259,12 @@ class ProcessorBatch3D(Actor):
         """Read config.yaml (+ the graph's config_overrides), pin CPU cores, build the pose estimator,
         calibration, hand association, joint definitions and the per-step logs."""
         source_folder = Path(__file__).resolve().parent.parent
+        with open(source_folder / 'config' / 'camera_config.yaml') as file:
+            camera_params = yaml.safe_load(file)['camera_params']
+        num, _, den = str(camera_params['fps']).partition('/')
+        self.frame_period_s = float(den or 1) / float(num)
+        if self.sync_by_time is None:
+            self.sync_by_time = bool((camera_params.get('trigger') or {}).get('enabled', False))
         with open(f'{source_folder}/config/config.yaml', 'r') as file:
             config = yaml.safe_load(file)
         # A graph can override config.yaml keys for this actor only (e.g. backend, calibration_toml,
@@ -803,6 +815,8 @@ class ProcessorBatch3D(Actor):
         """One frame per camera for this step: (frame_ids, starts, frame_nums, present_slots, capture_times)."""
         if self.align_frames:
             return self._gather_aligned()
+        if self.sync_by_time:
+            return self._gather_synced()
         return self._gather_newest()
 
     def _gather_aligned(self):
@@ -873,6 +887,51 @@ class ProcessorBatch3D(Actor):
             frame_ids[slot], starts[slot], fnums[slot] = best[:3]
             if len(best) >= 4:
                 caps[slot] = best[3]
+        present = [i for i, fid in enumerate(frame_ids) if fid is not None]
+        return frame_ids, starts, fnums, present, caps
+
+    def _gather_synced(self):
+        """Hardware-triggered cameras: for each, the frame of the newest trigger pulse that every sending camera has
+        delivered. Capture times are the camera clocks moved onto the host clock (actors/TIS.py), so one pulse's frames
+        lie within a fraction of a period of each other. A camera that lost that pulse sits the step out rather than
+        contributing another instant; one silent for 0.5 s is not waited for."""
+        frame_ids = [None] * self.num_cameras
+        starts = [None] * self.num_cameras
+        fnums = [-1] * self.num_cameras
+        caps = [None] * self.num_cameras
+        wired = [(s, self.links[f"frames{s}_in"]) for s in range(self.num_cameras) if f"frames{s}_in" in self.links]
+        half = 0.5 * self.frame_period_s
+
+        def drain():
+            for slot, link in wired:
+                while True:
+                    try:
+                        msg = link.get_nowait()
+                    except queue.Empty:
+                        break
+                    if len(msg) >= 4 and msg[3] is not None and np.isfinite(msg[3]):
+                        self._fbuf.setdefault(slot, deque(maxlen=60)).append(msg)
+                        self._fseen[slot] = time.time()
+
+        deadline = time.perf_counter() + max(self.gather_wait_ms, 5.0) / 1e3
+        while True:
+            drain()
+            now = time.time()
+            sending = [s for s, _ in wired if self._fbuf.get(s) and now - self._fseen[s] < 0.5]
+            target = min((self._fbuf[s][-1][3] for s in sending), default=None)
+            if target is not None and target > self._last_pulse_time + half:
+                break
+            if time.perf_counter() >= deadline:
+                return frame_ids, starts, fnums, [], caps     # no pulse that is new on every camera yet
+            time.sleep(0.001)
+        self._last_pulse_time = target
+        for slot in sending:
+            buf = self._fbuf[slot]
+            best = min(buf, key=lambda m: abs(m[3] - target))
+            while buf and buf[0][3] <= target + half:
+                buf.popleft()
+            if abs(best[3] - target) < half:
+                frame_ids[slot], starts[slot], fnums[slot], caps[slot] = best[:4]
         present = [i for i, fid in enumerate(frame_ids) if fid is not None]
         return frame_ids, starts, fnums, present, caps
 
