@@ -138,7 +138,7 @@ class VideoScreen3D(ManagedActor):
         falls behind.
         """
         pred_start = time.perf_counter()
-        link = self.links.get("preds_in")
+        link = self.links.get(name)
         if link is None:
             return None
         try:
