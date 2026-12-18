@@ -26,7 +26,7 @@ import onnxruntime as ort
 import yaml
 from improv.actor import Actor
 
-from . import cpu_affinity
+from . import cpu_affinity, frame_ring
 from .chunk_log import ChunkLog
 from .dlc_rtmpose_onnx import yolo_nms
 from .hand_onnx import prepare_providers
@@ -43,6 +43,7 @@ class ObjectTracker(Actor):
     _gather_frames = ProcessorBatch3D._gather_frames
     _gather_newest = ProcessorBatch3D._gather_newest
     _gather_aligned = ProcessorBatch3D._gather_aligned
+    _gather_synced = ProcessorBatch3D._gather_synced
     _setup_calibration = ProcessorBatch3D._setup_calibration
 
     def __init__(self, *args, **kwargs):
@@ -54,13 +55,19 @@ class ObjectTracker(Actor):
         self.score = {c: float(p.pop('score', kwargs.get('score', 0.3))) for c, p in self.classes.items()}
         self.providers = kwargs.get('providers') or ['CUDAExecutionProvider', 'CPUExecutionProvider']
         self.align_frames = bool(kwargs.get('align_frames', False))
+        self.sync_by_time = kwargs.get('sync_by_time')       # None = on when camera_config.yaml trigger is enabled
         self.gather_wait_ms = kwargs.get('gather_wait_ms')
         self.config_overrides = kwargs.get('config_overrides') or {}
-        self._fbuf, self._fseen, self._last_target = {}, {}, -1
+        self._fbuf, self._fseen, self._last_target, self._last_pulse_time = {}, {}, -1, -1.0
 
     def setup(self):
         cpu_affinity.pin_actor(cpu_affinity.BACKGROUND, label="ObjectTracker")   # E-cores: the P-cores stay with the hands
         source = Path(__file__).resolve().parent.parent
+        camera_params = yaml.safe_load((source / 'config' / 'camera_config.yaml').read_text())['camera_params']
+        num, _, den = str(camera_params['fps']).partition('/')
+        self.frame_period_s = float(den or 1) / float(num)
+        if self.sync_by_time is None:
+            self.sync_by_time = bool((camera_params.get('trigger') or {}).get('enabled', False))
         config = yaml.safe_load((source / 'config' / 'config.yaml').read_text()) | self.config_overrides
         fps = float(config.get('fps', 30))
         self.gather_wait_ms = float(1100.0 / fps if self.gather_wait_ms is None else self.gather_wait_ms)
@@ -92,7 +99,7 @@ class ObjectTracker(Actor):
         frame_ids, _, fnums, present, _ = self._gather_frames()
         if not present:
             return
-        fetched = self.client.get_many([frame_ids[s] for s in present])
+        fetched = frame_ring.get_many([frame_ids[s] for s in present])
         slots = [s for s, f in zip(present, fetched) if f is not None]
         if not slots:
             return

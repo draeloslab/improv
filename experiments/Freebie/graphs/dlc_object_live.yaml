@@ -28,7 +28,7 @@ fes:
   source: live
   cameras: [0, 1, 2, 4, 5]
   record_only: [3, 6]
-  save_video: false
+  save_video: true
 
 actors:
   GUI: {package: actors.video_screen_3d, class: Visual3D, visual: VideoScreen3D}
