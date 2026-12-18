@@ -93,11 +93,10 @@ onnx_min_presence: 0.5
 batch3d_model_path: '/path/to/dlc-project/dlc-models-pytorch/iteration-0/<shuffle>/train'
 batch3d_model_snapshot: "snapshot-best-160.pt"
 batch3d_detector_snapshot: "snapshot-detector-best-200.pt"   # unset for a bottom-up model
-# "pytorch" -> DeepLabCut's inference runners (~26 ms per 2-camera step).
 # "onnx"    -> actors/dlc_onnx.py on onnxruntime (~5-7 ms, keypoints within 0.03 px of DLC's). Export first with
 #              scripts/trt/export_dlc_onnx.py (-> models/dlc_trt/), for the live frame size dlc_onnx_frame_size.
 #              Providers as above; the detector stays on CUDA (its NMS has data-dependent shapes TensorRT can't take).
-dlc_engine: "onnx"            # "pytorch" = DeepLabCut's own runners, to compare (set per graph in config_overrides)
+dlc_engine: "onnx"            # or "rtmpose_onnx" (set per graph in config_overrides)
 dlc_onnx_frame_size: [960, 720]
 dlc_onnx_det_providers: null
 # TensorRT for the pose net saves ~0.5 ms and logs a harmless parse error; the detector is CUDA-only
@@ -173,7 +172,6 @@ geometric_association:
   # relaxes with speed; hold_frames: frames the last hand is repeated when lost; reset_mm: palm jump that restarts it.
   # Measured lag of the smoothed points behind the raw ones: ~50 ms median.
   smooth: {min_cutoff: 1.0, beta: 0.05, hold_frames: 5, reset_mm: 60}   # used only with smoothing_3d.method: one_euro
-  reject_gloves: {}         # e.g. {teal: [85, 112, 60]}; no measurable effect with geometric association
 
 # Hold-and-glide on the final 3D points (actors/continuity.py), so angles, GUI and UDP never have gaps or steps:
 # a keypoint holds its last value through a gap, and after a gap or a jump > jump_mm glides to the new value

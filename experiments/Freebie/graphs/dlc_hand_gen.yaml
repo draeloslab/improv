@@ -33,7 +33,6 @@ actors:
     config_overrides:
       batch3d_backend: dlc
       dlc_onnx_frame_size: [960, 720]      # must match the videos (models/dlc_trt/dlc_detector_960x720.onnx)
-      # dlc_engine: pytorch                # DeepLabCut's own runners instead of the ONNX default (config.yaml), to compare
       hand_association: geometric
       # must be the calibration of the replayed session's camera positions
       calibration_toml: 'calibration/<session>/calibration.toml'

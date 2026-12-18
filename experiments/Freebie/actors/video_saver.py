@@ -9,8 +9,8 @@ import numpy as np
 import yaml
 from improv.actor import ManagedActor
 
-from . import cpu_affinity
-from .run_paths import get_logger, run_folder, video_session_folder
+from . import cpu_affinity, frame_ring
+from .run_paths import get_logger, run_folder, run_id, video_session_folder
 from .video_converter import VideoConverter
 
 logger = get_logger(__name__, "camera_video_saver.log")
@@ -20,23 +20,57 @@ logger = get_logger(__name__, "camera_video_saver.log")
 SILENCE_WARNING_S = 2.0
 
 
+def _shared_t0(t):
+    """Capture time of the first frame any saver of this run saw (the first caller's t; every later caller gets the same
+    value). It is the pulse all savers count from, so save_every keeps the same pulses on every camera."""
+    path = Path('/dev/shm') / f'fes_{run_id()}_pulse0'
+    tmp = path.with_name(f'{path.name}.{os.getpid()}')
+    tmp.write_text(repr(float(t)))
+    try:
+        os.link(tmp, path)            # atomic: only the first saver's file becomes the shared one
+    except FileExistsError:
+        pass
+    tmp.unlink()
+    return float(path.read_text())
+
+
 class VideoSaver(ManagedActor):
     """Streams one camera's frames to buffer_NNNNN.bin files (buffer_length s each, length-prefixed raw
     frames) for VideoConverter to turn into an mp4 afterwards.
 
-    Each frame is fetched from the store as soon as its id arrives and handed to a writer thread. Fetching a
-    whole buffer's ids at once would hit Redis with ~150 x 1.5 MB reads per camera every 5 s -- Redis is
-    single-threaded, so the cameras' writes would queue behind them.
+    Each frame is copied out of the camera's shared-memory ring (actors/frame_ring.py) as soon as its ref arrives and handed
+    to a writer thread. The ring reuses a slot after frame_ring.SLOTS frames, so the reader must not fall further behind.
     """
 
     def __init__(self, *args, **kwargs):
-        """Graph kwargs: camera_num (index into camera_config.yaml active_cameras)."""
+        """Graph kwargs: camera_num (index into camera_config.yaml active_cameras); save_every: record the frames of every
+        Nth trigger pulse only (2 at 60 fps = a 30 fps recording; the processor still gets every frame)."""
         super().__init__(*args, **kwargs)
         self.camera_num = kwargs['camera_num']
+        self.save_every = int(kwargs.get('save_every', 1))
+        self._pulse = self._t_prev = None
+
+    def _keep(self, msg):
+        """save_every: True for the frames of every Nth pulse, the same pulses on every camera. Pulses are counted on the
+        camera's own clock (exact gaps: a dropped frame skips a number instead of shifting the count), from the pulse number
+        of this camera's first frame relative to _shared_t0. Without the camera clock (no tcam statistics; free-running
+        cameras have no common pulses anyway) it is every Nth frame of this camera: host stamps jitter too much to count."""
+        if self.save_every == 1:
+            return True
+        cap = msg[3] if len(msg) > 3 else None
+        t = msg[4] if len(msg) > 4 else np.nan
+        if cap is None or not np.isfinite(t):
+            return msg[2] % self.save_every == 0
+        if self._pulse is None:
+            self._pulse = round((cap - _shared_t0(cap)) / self.period)
+        else:
+            self._pulse += max(1, round((t - self._t_prev) / self.period))
+        self._t_prev = t
+        return self._pulse % self.save_every == 0
 
     # ------------------------------------------------------------------ threads
     def read_frames_process(self):
-        """q_in -> store get -> writer queue, one frame at a time."""
+        """q_in -> frame ring -> writer queue, one frame at a time."""
         last_frame, silent = time.time(), False
         while not self.stop_program:
             try:
@@ -47,8 +81,7 @@ class VideoSaver(ManagedActor):
                     logger.warning(f"[Camera {self.camera_name}] no frames for {SILENCE_WARNING_S:.0f} s "
                                    f"(camera disconnected or stalled?)")
                 continue
-            except Exception as e:
-                logger.error(f"[Camera {self.camera_name}] reading q_in: {e}")
+            if not self._keep(msg):
                 continue
             self.start_times.append(time.time())
             t0 = time.perf_counter()
@@ -59,23 +92,15 @@ class VideoSaver(ManagedActor):
             frame_id = msg[0] if msg else None
             if frame_id is None:
                 continue
-            try:
-                frame = self.client.get(frame_id)
-            except Exception as e:      # one lost frame (e.g. expired from the store) must not end the recording
+            frame = frame_ring.get(frame_id)
+            if frame is None:       # the camera reused the slot first: this saver is more than frame_ring.SLOTS frames behind
                 self.frames_lost += 1
-                logger.error(f"[Camera {self.camera_name}] frame {self.total_frames} not saved: {e}")
-                continue
-            if frame is None:
-                # get() returns None (it does not raise) for an expired/missing frame.
-                # Passing it on might end the recording silently
-                # while this thread kept counting frames as saved.
-                self.frames_lost += 1
-                logger.error(f"[Camera {self.camera_name}] frame {self.total_frames} not saved: "
-                             f"not in the store (expired?)")
+                logger.error(f"[Camera {self.camera_name}] frame {self.total_frames} not saved: overwritten before it was read")
                 continue
             self.write_queue.put(frame)
             # camera capture time of THIS video frame (msg = [id, camera_start, frame_num, capture_time]); row k = mp4 frame k
             self.capture_times.append(msg[3] if len(msg) > 3 and msg[3] is not None else np.nan)
+            self.camera_times.append(msg[4] if len(msg) > 4 else np.nan)     # camera clock: the trigger pulse of this frame
             self.total_frames += 1
             self.frame_count += 1
             if self.frame_count % 900 == 0:
@@ -102,7 +127,7 @@ class VideoSaver(ManagedActor):
                 if n_in_file == num_buf_frames:
                     f.close()
                     f, n_in_file, num_buffer = None, 0, num_buffer + 1
-        except Exception as e:
+        except OSError as e:          # e.g. disk full: log it rather than lose the thread silently
             logger.error(f"[Camera {self.camera_name}] writing buffer {num_buffer}: {e}")
         finally:
             if f is not None:
@@ -115,18 +140,20 @@ class VideoSaver(ManagedActor):
         # inherit this affinity) on the E-cores leaves the P-cores for the processor and camera readers.
         cpu_affinity.pin_actor(cpu_affinity.BACKGROUND, label=f"VideoSaver cam{self.camera_num}")
 
-        self._getStoreInterface()
 
         source_folder = Path(__file__).resolve().parent.parent
         with open(f'{source_folder}/config/camera_config.yaml', 'r') as file:
             camera_config = yaml.safe_load(file)
 
         camera_params = camera_config['camera_params']
-        # Frames in the store are at stream_resolution (TIS scales in GStreamer); falls back to `resolution`.
+        # Frames in the ring are at stream_resolution (TIS scales in GStreamer); falls back to `resolution`.
         stream_res = camera_params.get('stream_resolution', camera_params['resolution'])
         self.frame_w = stream_res['width']
         self.frame_h = stream_res['height']
-        self.fps = int(camera_params['fps'].split('/')[0])
+        num, _, den = str(camera_params['fps']).partition('/')
+        self.period = float(den or 1) / float(num)            # trigger / camera frame period
+        self.fps = round(1 / self.period / self.save_every)   # the recording's rate
+        logger.info(f"[cam {self.camera_num}] recording every {self.save_every} frame(s): {self.fps} fps")
 
         camera_config = camera_config['active_cameras'][self.camera_num]['camera']
         self.camera_name = camera_config['name']
@@ -144,9 +171,10 @@ class VideoSaver(ManagedActor):
         timestamp_hhmm = session_folder.name[:4]
         self.output_video = os.path.join(self.out_folder_video, f"camera_video_{self.camera_num+1}_{timestamp_hhmm}.mp4")
 
-        self.latencies = []           # per frame: store get + hand-off to the writer (s)
+        self.latencies = []           # per frame: ring copy + hand-off to the writer (s)
         self.start_times = []         # per frame: wall time it was taken off q_in
-        self.capture_times = []       # per WRITTEN frame: camera capture time (TIS buffer timestamp, wall clock)
+        self.capture_times = []       # per WRITTEN frame: capture time (wall clock, see actors/TIS.py)
+        self.camera_times = []        # per WRITTEN frame: the camera's own clock, s
         self.out_folder = run_folder()
         logger.info(f"Latency Output folder set to {self.out_folder}")
 
@@ -193,10 +221,11 @@ class VideoSaver(ManagedActor):
             self.writer_thread.join()
 
         logger.info(f"[Camera {self.camera_name}] total frames saved: {self.total_frames}"
-                    + (f", {self.frames_lost} lost (not in the store any more)" if self.frames_lost else ""))
+                    + (f", {self.frames_lost} lost (overwritten in the ring first)" if self.frames_lost else ""))
         np.save(self.out_folder / f"saverlatencies_cam_{self.camera_num}.npy", self.latencies)
         np.save(self.out_folder / f"saverstarts_cam_{self.camera_num}.npy", self.start_times)
         np.save(self.out_folder / f"saver_capture_cam_{self.camera_num}.npy", np.asarray(self.capture_times, float))
+        np.save(self.out_folder / f"saver_camtime_cam_{self.camera_num}.npy", np.asarray(self.camera_times, float))
         logger.info(f"[Camera {self.camera_name}] Latencies saved to {self.out_folder}")
 
         self.wait_conversion_process()
@@ -216,7 +245,7 @@ class VideoSaver(ManagedActor):
                 msg = link.get(timeout=0.5)
             except KeyboardInterrupt:
                 return
-            except Exception:
+            except Empty:
                 msg = None
             if msg is not None:
                 logger.info(f"[Camera {self.camera_name}] received message: {msg}")

@@ -2,6 +2,7 @@
 import ipaddress
 import json
 import os
+import queue
 import socket
 import time
 from pathlib import Path
@@ -252,20 +253,15 @@ class SenderUDP(Actor):
         if link is None:
             return None
 
-        msg = None
         try:
             msg = link.get(timeout=0.0001)
-        except Exception:
+        except queue.Empty:
             return None
         while True:
             try:
                 msg = link.get_nowait()
-            except Exception:
+            except queue.Empty:
                 break
-
-        if not isinstance(msg, dict):
-            logger.warning(f"joints_in delivered a {type(msg).__name__}, expected dict; ignoring")
-            return None
 
         angles = msg.get('joint_angles') or {}
         names = msg.get('joint_names')
@@ -330,7 +326,7 @@ class SenderUDP(Actor):
         try:
             self.sock_send.sendto(json.dumps(payload).encode('utf-8'), (self.UDP_IP_send, self.keypoint_port))
             self.keypoints_sent += 1
-        except Exception as e:
+        except OSError as e:
             logger.error(f"could not send 3D keypoints: {e}")
 
     def _send_stims(self):
@@ -339,13 +335,13 @@ class SenderUDP(Actor):
         while link is not None:
             try:
                 req = link.get_nowait()
-            except Exception:
+            except queue.Empty:
                 return
             try:
                 self.sock_send.sendto(json.dumps(req).encode('utf-8'), (self.UDP_IP_send, self.stim_port))
                 self.stim_sent.append((time.time(), req))
                 logger.info("stim request %s sent to %s:%d", req.get('id'), self.UDP_IP_send, self.stim_port)
-            except Exception as e:
+            except OSError as e:
                 logger.error(f"could not send stim request {req!r}: {e}")
 
     def _send_objects(self):
@@ -388,7 +384,7 @@ class SenderUDP(Actor):
                 continue  # slot not wired this run
             try:
                 element = link.get_nowait()
-            except Exception:
+            except queue.Empty:
                 continue  # nothing new
 
             # Current format: [pred, angle, camera_start, frame_num, camera_num].
@@ -471,7 +467,7 @@ class SenderUDP(Actor):
             self.sock_send.sendto(data_bytes, (self.UDP_IP_send, self.UDP_PORT_send))
             logger.debug("Sent %d bytes via UDP to %s:%d: %s", len(data_bytes),
                          self.UDP_IP_send, self.UDP_PORT_send, payload)   # lazy: formatted only when DEBUG is on
-        except Exception as e:
+        except OSError as e:
             logger.error(f"Error sending UDP data: {e}")
             return
 
@@ -517,10 +513,7 @@ class SenderUDP(Actor):
             else:
                 logger.info(f"Camera {cam}: no angle data collected")
 
-        try:
-            self.sock_send.close()
-        except Exception as e:
-            logger.error(f"Error closing socket: {e}")
+        self.sock_send.close()
 
         # --- Save all timing/data logs, one set of files per camera_num ---
         # Filenames are `_cam{N}.npy` where N is the REAL camera_num, so a

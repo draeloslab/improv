@@ -21,8 +21,8 @@ The pipeline per step is:
       mediapipe_engine "onnx"      -> actors/hand_onnx.py, the same two networks on onnxruntime
                                       (12.6 ms CPU, 2.4 ms TensorRT for 2 cameras)
   - "dlc": a DeepLabCut top-down model (detector + pose net), all cameras in one batch.
-      dlc_engine "pytorch" -> DeepLabCut's inference runners (~26 ms / 2 cameras)
-      dlc_engine "onnx"    -> actors/dlc_onnx.py on onnxruntime (~5-7 ms / 2 cameras)
+      dlc_engine "onnx"         -> actors/dlc_onnx.py on onnxruntime (~5-7 ms / 2 cameras)
+      dlc_engine "rtmpose_onnx" -> actors/dlc_rtmpose_onnx.py (one hand per crop, YOLO or SSDLite boxes)
 
 Both backends produce the same per-camera (x, y, score) rows, so everything after `_infer` is shared.
 
@@ -34,13 +34,15 @@ Joint angles are the same bone-to-bone angle dlc2kinematics computes, vectorised
 import json
 import os
 import faulthandler
+import queue
+from collections import deque
 # Limit numpy/BLAS threading to avoid contention with PyTorch in multiprocessing
 os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
 import time
-import traceback
+import warnings
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -50,7 +52,6 @@ import numpy as np
 import yaml
 
 from improv.actor import Actor
-from improv.store import ObjectNotFoundError
 
 # Only needed for triangulation. Tolerated as missing so a `triangulate: false`
 # (2D-only) run works in an env without it; the actor raises in setup if 3D is
@@ -62,13 +63,12 @@ except ImportError:
     CameraGroup = None
     _HAVE_3D_DEPS = False
 
-# torch/deeplabcut (the "dlc" backend) and mediapipe (the "mediapipe" backend)
-# are imported lazily inside _setup_dlc/_setup_mediapipe -- a machine running
-# only one backend doesn't need the other's dependencies installed.
+# onnxruntime models (the "dlc" backend) and mediapipe (the "mediapipe" backend) are imported lazily inside
+# _setup_dlc/_setup_mediapipe -- a machine running only one backend doesn't need the other's dependencies installed.
 
-from . import cpu_affinity
+from . import cpu_affinity, frame_ring
 from .kalmanfilter import KalmanHandSmoother
-from .hand_assoc3d import HandTracker3D, glove_mask
+from .hand_assoc3d import HandTracker3D
 from .held_hand3d import HeldHandTracker
 from .continuity import ContinuousPose
 from .kalman3d import KalmanPose3D
@@ -203,14 +203,14 @@ def _hand_layouts(bodyparts):
 class ProcessorBatch3D(Actor):
     """One actor for N cameras: pose estimation on every camera each step, then 3D keypoints and joint angles.
 
-    Inputs: frames{i}_in for camera slot i ([store id, camera_start, frame_num, capture_time] messages).
+    Inputs: frames{i}_in for camera slot i ([frame ref, camera_start, frame_num, capture_time, ...] messages, actors/frame_ring.py).
     Output (q_out): one dict per step with joint_angles, joint_names, points_3d (K, 3) mm, points_2d
     (num_cameras, K, 3), skeleton_idx, bodyparts, camera_start (earliest camera in the step), frame_num.
     """
 
     def __init__(self, *args, **kwargs):
-        """Graph kwargs: num_cameras, camera_nums, pred_active, triangulate, align_frames (replay),
-        gather_wait_ms, max_frame_skew_ms, compute_cores, config_overrides (dict merged over config.yaml)."""
+        """Graph kwargs: num_cameras, camera_nums, pred_active, triangulate, align_frames (replay), sync_by_time,
+        gather_wait_ms, compute_cores, pipeline, config_overrides (dict merged over config.yaml)."""
         super().__init__(*args, **kwargs)
         self.num_cameras = kwargs.get('num_cameras', 4)
         # Physical camera_num for each frames{i}_in slot, in slot order. Slot
@@ -219,17 +219,15 @@ class ProcessorBatch3D(Actor):
         # therefore to the right calibration entry.
         self.camera_nums = kwargs.get('camera_nums', list(range(self.num_cameras)))
         self.pred_active = kwargs.get('pred_active', True)
-        # A camera whose frame was captured more than this many ms before the newest
-        # frame in the step is left out of that step's triangulation (its 2D keypoints
-        # are still shown). None = never drop. Uses the cameras' driver capture
-        # timestamps, so it does nothing for a camera that sends none (e.g. Generator).
-        self.max_frame_skew_ms = kwargs.get('max_frame_skew_ms', None)
         # Replay only: process the newest frame NUMBER every camera has reached,
         # instead of each camera's newest frame, so all views are the same instant
         # even when this actor can't keep up (it then skips the same frames on
         # every camera). Needs sources whose frame_num counts the same video frame
         # (actors.generator); free-running cameras' counters are not comparable.
         self.align_frames = bool(kwargs.get('align_frames', False))
+        # Live, hardware-triggered cameras: a step takes the frames of ONE trigger pulse (see _gather_synced).
+        # None = on when camera_config.yaml camera_params.trigger is enabled.
+        self.sync_by_time = kwargs.get('sync_by_time')
         # Live cameras: how long a step waits, after its first frame, for the other cameras' frames (ms). The
         # cameras free-run up to a whole frame out of phase, so the wait must cover a
         # frame period: with 12 ms and the fast ONNX engine, steps alternated between one camera and the other (36-55%
@@ -239,6 +237,7 @@ class ProcessorBatch3D(Actor):
         self._fbuf = {}
         self._fseen = {}     # slot -> wall time its last message arrived
         self._last_target = -1
+        self._last_pulse_time = -1.0
         # P-cores to claim (default: one per camera). More helps mediapipe a little
         # (4 cams: 31.7 ms on 4 cores, 29.2 on 7); E-cores make it slower.
         self.compute_cores = kwargs.get('compute_cores', None)
@@ -246,6 +245,10 @@ class ProcessorBatch3D(Actor):
         # to the GUI, but skip calibration, triangulation and joint angles. For
         # runs without a usable calibration.
         self.triangulate = kwargs.get('triangulate', True)
+        # True: the next step's gather -> frames -> pose estimation (GPU) runs on a worker thread while this step's association,
+        # 3D and angles run, so a step costs max(front, back) instead of their sum. Each frame's own latency is unchanged.
+        self.pipeline = bool(kwargs.get('pipeline', False))
+        self._pool, self._next = None, None
 
     # ------------------------------------------------------------------ setup
 
@@ -253,6 +256,12 @@ class ProcessorBatch3D(Actor):
         """Read config.yaml (+ the graph's config_overrides), pin CPU cores, build the pose estimator,
         calibration, hand association, joint definitions and the per-step logs."""
         source_folder = Path(__file__).resolve().parent.parent
+        with open(source_folder / 'config' / 'camera_config.yaml') as file:
+            camera_params = yaml.safe_load(file)['camera_params']
+        num, _, den = str(camera_params['fps']).partition('/')
+        self.frame_period_s = float(den or 1) / float(num)
+        if self.sync_by_time is None:
+            self.sync_by_time = bool((camera_params.get('trigger') or {}).get('enabled', False))
         with open(f'{source_folder}/config/config.yaml', 'r') as file:
             config = yaml.safe_load(file)
         # A graph can override config.yaml keys for this actor only (e.g. backend, calibration_toml,
@@ -278,7 +287,6 @@ class ProcessorBatch3D(Actor):
         cpu_affinity.pin_actor(cpu_affinity.COMPUTE, slot=0, label="ProcessorBatch3D",
                                n_slots=n_slots)
 
-        self._getStoreInterface()
 
         if not self.pred_active:
             logger.info("ProcessorBatch3D: pred_active=False, no pose estimation; forwarding frame numbers only")
@@ -380,9 +388,6 @@ class ProcessorBatch3D(Actor):
                     hold_tol_px=g.get('hold_tol_px'), join_tol_px=g.get('join_tol_px'),
                     keypoint_tol_px=g.get('keypoint_tol_px'), triangulate=self.tri,
                     side_rule=self._side_rule(config))
-                gl = g.get('reject_gloves') or {}
-                self.glove_teal = tuple(gl['teal']) if gl.get('teal') else None
-                self.glove_white = tuple(gl['white']) if gl.get('white') else None
                 logger.info(f"hand association: geometric, {g}")
         self.held_tracker = None
         if self.association == 'region':
@@ -436,7 +441,10 @@ class ProcessorBatch3D(Actor):
                          if self.smoothing_method == 'kalman' else None)
         logger.info(f"3D smoothing: {self.smoothing_method}"
                     + (f" {sm3.get('kalman') or {}}" if self.kalman3d else f", continuity {cont}" if self.continuity else ""))
-        self.angles_log = L('batch3d_joint_angles')
+        self.angles_log = L('batch3d_joint_angles')          # the angles sent (after angle_median)
+        # config angle_median N: causal median of each joint angle over the last N steps (1 = off). An angle not measured this
+        # step stays NaN (null over UDP): the median smooths measurements, it never stands in for one.
+        self._angle_hist = deque(maxlen=max(1, int(config.get('angle_median', 1))))
         self._setup_kinematic_fit(config, source_folder)
         self.timestamps = []
         self.frame_nums_received = L('batch3d_frame_nums')
@@ -445,7 +453,6 @@ class ProcessorBatch3D(Actor):
         # timestamps; NaN if <2 cameras stamped). Unlike frame_skew, this is not
         # affected by when each camera actor happened to start counting.
         self.time_skew_ms = []
-        self.stale_cameras = []        # slots left out of triangulation by max_frame_skew_ms, per step
         self.cameras_present = []      # how many cameras contributed each step
 
         self.queue_wait_latencies = []
@@ -457,6 +464,9 @@ class ProcessorBatch3D(Actor):
         self.total_latencies = []
 
         logger.info(f"Output folder set to {self.out_folder}")
+        if self.pipeline:
+            self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="front")     # inherits the pinned P-cores
+        logger.info(f"pipeline (front half on a worker thread): {self.pipeline}")
         logger.info(f"likelihood threshold {self.likelihood_threshold}, "
                     f"min cameras per keypoint {self.min_cameras}")
         logger.info("Completed setup for ProcessorBatch3D")
@@ -625,7 +635,7 @@ class ProcessorBatch3D(Actor):
         # dlc_engine: "onnx" runs the same detector + pose net through actors/dlc_onnx.py (onnxruntime, no torch/deeplabcut at run
         # time): 5.2 ms vs 25.9 ms per 2-camera step in scripts/trt/validate_dlc_onnx.py, keypoints within 0.03 px (median) of DLC's.
         # Needs models/dlc_trt/*.onnx from scripts/trt/export_dlc_onnx.py, exported for the live frame size (dlc_onnx_frame_size).
-        self.dlc_engine = str(config.get('dlc_engine', 'pytorch')).lower()
+        self.dlc_engine = str(config.get('dlc_engine', 'onnx')).lower()
         # dlc_engine: "rtmpose_onnx" is a one-hand-per-crop DLC model (SSDLite + RTMPose-m, 21 keypoints per hand,
         # chirality-free): up to dlc_rtmpose_max_hands boxes per camera, each a hand candidate for the geometric association (the
         # same route MediaPipe's hands take). Needs models/dlc_rtmpose from scripts/trt/export_dlc_rtmpose_onnx.py.
@@ -652,82 +662,24 @@ class ProcessorBatch3D(Actor):
             self.bodyparts = ([_prefixed_hand_names("right")[n] for n in MEDIAPIPE_LANDMARK_NAMES]
                               + [_prefixed_hand_names("left")[n] for n in MEDIAPIPE_LANDMARK_NAMES])
             self.n_keypoints = len(self.bodyparts)
-            self.pose_runner = self.detector_runner = None
             logger.info(f"dlc engine: rtmpose_onnx ({models}; {self.rtm.meta['pose_snapshot']} + {self.rtm.meta['detector_snapshot']}), "
                         f"det_score {self.rtm.det_score}, max_hands {self.rtm.max_hands}, keypoint likelihood >= {self.rtm_min_lik}, "
                         f"tracking {'on (redetect every %d, refresh every %d, pad %.2f)' % (self.rtm.redetect_every, self.rtm.refresh_every, self.rtm.track_pad) if self.rtm.track else 'off'}, "
-                        f"detector {'YOLO ' + str(config.get('dlc_rtmpose_detector_onnx')) + ' x%d' % self.rtm.det_batch if self.rtm.yolo is not None else 'batched x%d' % self.rtm.det_batch if self.rtm.det_b is not None else 'one frame per call'}")
+                        f"detector {'YOLO ' + str(config.get('dlc_rtmpose_detector_onnx')) if self.rtm.yolo is not None else 'SSDLite'}, "
+                        f"{self.rtm.det_batch or 'any number of'} frames per call")
             return
         if self.dlc_engine == 'onnx':
-            import yaml as _yaml
             from .dlc_onnx import DlcOnnxTopDown
             train_dir = Path(config['batch3d_model_path'])
             with open(train_dir / 'pytorch_config.yaml') as f:
-                self.bodyparts = list(_yaml.safe_load(f)['metadata']['bodyparts'])
+                self.bodyparts = list(yaml.safe_load(f)['metadata']['bodyparts'])
             self.n_keypoints = len(self.bodyparts)
             models = Path(config.get('dlc_onnx_models_dir', Path(__file__).resolve().parents[1] / 'models' / 'dlc_trt')).expanduser()
             self.dlc_onnx = DlcOnnxTopDown(models, frame_size=tuple(config.get('dlc_onnx_frame_size', [960, 720])),
                                            det_providers=config.get('dlc_onnx_det_providers'), pose_providers=config.get('dlc_onnx_pose_providers'))
-            self.pose_runner = self.detector_runner = None
             logger.info(f"dlc engine: onnx ({models}), {self.n_keypoints} keypoints")
             return
-        import torch
-        from deeplabcut.pose_estimation_pytorch.config import read_config_as_dict
-        from deeplabcut.pose_estimation_pytorch.apis.utils import get_inference_runners
-        torch.set_num_threads(1)
-
-        train_dir = Path(config['batch3d_model_path'])
-        snapshot_path = train_dir / config['batch3d_model_snapshot']
-        # Top-down models (method: td) need their detector to find the crop the
-        # pose net runs on; bottom-up models leave batch3d_detector_snapshot unset.
-        det_snap = config.get('batch3d_detector_snapshot')
-        detector_path = train_dir / det_snap if det_snap else None
-        model_cfg = read_config_as_dict(train_dir / "pytorch_config.yaml")
-
-        # PAF -> HeatmapPredictor override, same as processor.py. These models
-        # are single-animal, so PAF's grouping step has no job to do and is the
-        # sole source of blanked-out (NaN) keypoints; HeatmapPredictor argmaxes
-        # per bodypart and always returns a coordinate + score. Critically for
-        # 3D: a NaN here is indistinguishable from "below threshold" downstream,
-        # so PAF would silently starve the triangulation.
-        if config.get('single_animal_predictor', True):
-            try:
-                head_cfg = model_cfg['model']['heads']['bodypart']
-                old_pred = head_cfg.get('predictor', {})
-                if old_pred.get('type') != 'HeatmapPredictor':
-                    locref_std = old_pred.get('locref_stdev', old_pred.get('locref_std', 7.2801))
-                    head_cfg['predictor'] = {
-                        'type': 'HeatmapPredictor',
-                        'apply_sigmoid': old_pred.get('apply_sigmoid', True),
-                        'clip_scores': old_pred.get('clip_scores', False),
-                        'location_refinement': True,
-                        'locref_std': locref_std,
-                    }
-                    logger.info(f"predictor {old_pred.get('type')} -> HeatmapPredictor")
-            except (KeyError, TypeError) as e:
-                logger.warning(f"could not override predictor ({e}); keeping the model's own")
-
-        # Configs written by a newer DLC carry unset (null) detector options the
-        # installed one does not know (SSDLite has no `variant` here) -- drop
-        # them so the constructor falls back to its own defaults.
-        det_model = (model_cfg.get('detector') or {}).get('model')
-        if isinstance(det_model, dict):
-            for k in [k for k, v in det_model.items() if v is None]:
-                del det_model[k]
-
-        self.bodyparts = list(model_cfg['metadata']['bodyparts'])
-        self.n_keypoints = len(self.bodyparts)
-
-        self.pose_runner, self.detector_runner = get_inference_runners(
-            model_config=model_cfg,
-            snapshot_path=snapshot_path,
-            max_individuals=1,
-            batch_size=self.num_cameras,
-            detector_batch_size=self.num_cameras if detector_path else 1,
-            detector_path=detector_path,
-        )
-        logger.info(f"dlc model {train_dir.name} / {config['batch3d_model_snapshot']}, "
-                    f"batch_size={self.num_cameras}")
+        raise ValueError(f"unknown dlc_engine {self.dlc_engine!r}, expected 'onnx' or 'rtmpose_onnx'")
 
     def _setup_calibration(self, config, source_folder):
         """Load the anipose calibration and work out which row is which camera.
@@ -757,11 +709,7 @@ class ProcessorBatch3D(Actor):
             logger.error(f"calibration file {toml_path} not found -- 3D output will be all-NaN")
             return
 
-        try:
-            self.cgroup = CameraGroup.load(str(toml_path))
-        except Exception as e:
-            logger.error(f"could not load calibration {toml_path}: {e}")
-            return
+        self.cgroup = CameraGroup.load(str(toml_path))
 
         calib_names = list(self.cgroup.get_names())
         # camera_num -> name in the toml. Defaults to "cam{N}"; overridable for a
@@ -803,12 +751,13 @@ class ProcessorBatch3D(Actor):
         """One frame per camera for this step: (frame_ids, starts, frame_nums, present_slots, capture_times)."""
         if self.align_frames:
             return self._gather_aligned()
+        if self.sync_by_time:
+            return self._gather_synced()
         return self._gather_newest()
 
     def _gather_aligned(self):
         """align_frames: buffer every camera's messages and return, for each, the
         frame whose frame_num is the newest one ALL cameras have reached."""
-        from collections import deque
         frame_ids = [None] * self.num_cameras
         starts = [None] * self.num_cameras
         fnums = [-1] * self.num_cameras
@@ -824,12 +773,12 @@ class ProcessorBatch3D(Actor):
             if not buf or buf[-1][2] <= self._last_target:
                 try:
                     buf.append(link.get(timeout=0.002)); got += 1
-                except Exception:
+                except queue.Empty:
                     pass
             while True:
                 try:
                     buf.append(link.get_nowait()); got += 1
-                except Exception:
+                except queue.Empty:
                     break
             if got:
                 self._fseen[slot] = time.time()
@@ -876,6 +825,58 @@ class ProcessorBatch3D(Actor):
         present = [i for i, fid in enumerate(frame_ids) if fid is not None]
         return frame_ids, starts, fnums, present, caps
 
+    def _gather_synced(self):
+        """Hardware-triggered cameras: for each, the frame of the newest trigger pulse that every sending camera has
+        delivered. Capture times are the camera clocks moved onto the host clock (actors/TIS.py), so one pulse's frames
+        lie within a fraction of a period of each other. A camera that lost that pulse sits the step out rather than
+        contributing another instant; one silent for 0.5 s is not waited for."""
+        frame_ids = [None] * self.num_cameras
+        starts = [None] * self.num_cameras
+        fnums = [-1] * self.num_cameras
+        caps = [None] * self.num_cameras
+        wired = [(s, self.links[f"frames{s}_in"]) for s in range(self.num_cameras) if f"frames{s}_in" in self.links]
+        half = 0.5 * self.frame_period_s
+
+        def drain():
+            for slot, link in wired:
+                while True:
+                    try:
+                        msg = link.get_nowait()
+                    except queue.Empty:
+                        break
+                    if len(msg) >= 4 and msg[3] is not None and np.isfinite(msg[3]):
+                        self._fbuf.setdefault(slot, deque(maxlen=60)).append(msg)
+                        self._fseen[slot] = time.time()
+
+        # Wait until every camera heard from in the last 0.5 s has a pulse newer than the last step's -- including cameras
+        # whose buffers the last step emptied -- but at most gather_wait_ms after the first camera delivered one; then go
+        # with the cameras that have it.
+        wait = max(self.gather_wait_ms, 5.0) / 1e3
+        deadline, started = time.perf_counter() + wait, False
+        while True:
+            drain()
+            now = time.time()
+            sending = [s for s, _ in wired if now - self._fseen.get(s, -1e9) < 0.5]
+            new = [s for s in sending if self._fbuf.get(s) and self._fbuf[s][-1][3] > self._last_pulse_time + half]
+            if new and not started:
+                started, deadline = True, time.perf_counter() + wait
+            if new and (len(new) == len(sending) or time.perf_counter() >= deadline):
+                break
+            if not new and time.perf_counter() >= deadline:
+                return frame_ids, starts, fnums, [], caps     # no new pulse on any camera yet
+            time.sleep(0.001)
+        target = min(self._fbuf[s][-1][3] for s in new)
+        self._last_pulse_time = target
+        for slot in new:
+            buf = self._fbuf[slot]
+            best = min(buf, key=lambda m: abs(m[3] - target))
+            while buf and buf[0][3] <= target + half:
+                buf.popleft()
+            if abs(best[3] - target) < half:
+                frame_ids[slot], starts[slot], fnums[slot], caps[slot] = best[:4]
+        present = [i for i, fid in enumerate(frame_ids) if fid is not None]
+        return frame_ids, starts, fnums, present, caps
+
     def _gather_newest(self):
         """Take the newest frame from every camera slot.
 
@@ -903,7 +904,7 @@ class ProcessorBatch3D(Actor):
                 while True:
                     try:
                         newest[slot] = link.get_nowait()
-                    except Exception:
+                    except queue.Empty:
                         break
                     self._fseen[slot] = time.time()
 
@@ -918,12 +919,9 @@ class ProcessorBatch3D(Actor):
             while not expect <= newest.keys() and time.perf_counter() < deadline:
                 time.sleep(0.001)
                 drain()
-        for slot, msg in newest.items():
-            if len(msg) >= 3:
-                frame_ids[slot], starts[slot], fnums[slot] = msg[:3]
-                if len(msg) >= 4: caps[slot] = msg[3]
-            elif len(msg) == 2:
-                frame_ids[slot], starts[slot] = msg
+        for slot, msg in newest.items():          # [store id, camera_start, frame_num(, capture_time, ...)]
+            frame_ids[slot], starts[slot], fnums[slot] = msg[:3]
+            caps[slot] = msg[3] if len(msg) > 3 else None
 
         present = [i for i, fid in enumerate(frame_ids) if fid is not None]
         return frame_ids, starts, fnums, present, caps
@@ -943,7 +941,8 @@ class ProcessorBatch3D(Actor):
             faulthandler.cancel_dump_traceback_later()
 
     def _run_step(self):
-        """Gather -> store get -> pose estimation -> (association) -> triangulation -> _finish_step."""
+        """One step: _front (gather -> frames -> pose estimation), then _back (association -> 3D -> angles -> emit). With
+        `pipeline`, the next step's _front is started on the worker thread before this step's _back runs."""
         if not self.pred_active:
             # frame-number passthrough: same message as triangulate=False, with no keypoints or angles
             step_start = time.perf_counter()
@@ -951,7 +950,16 @@ class ProcessorBatch3D(Actor):
             if present:
                 self._emit(None, {}, starts, fnums, present, None, step_start)
             return
+        if self._pool is None:
+            step = self._front()
+        else:
+            step = (self._next or self._pool.submit(self._front)).result()      # re-raises anything _front raised
+            self._next = self._pool.submit(self._front)
+        if step is not None:
+            self._back(*step)
 
+    def _front(self):
+        """Gather -> frames -> pose estimation. Returns what _back needs, or None if no camera had a frame."""
         step_start = time.perf_counter()
 
         # --- 1. one newest frame per camera ---
@@ -960,75 +968,44 @@ class ProcessorBatch3D(Actor):
         self.queue_wait_latencies.append(time.perf_counter() - t0)
 
         if not present:
-            return
+            return None
 
-        # --- 2. pull the frames out of the store ---
+        # --- 2. copy the frames out of the cameras' shared-memory rings; a frame already overwritten (None) drops only that camera ---
         t0 = time.perf_counter()
-        # One MGET for every present camera instead of a GET per camera. Results
-        # come back aligned with "present"; a missing camera is None and is
-        # skipped on its own without dropping the rest of the batch.
         frames = {}
-        try:
-            fetched = self.client.get_many([frame_ids[slot] for slot in present])
-        except Exception as e:
-            logger.error(f"slots {present}: store get_many failed: {e}")
-            fetched = [None] * len(present)
-        for slot, frame in zip(present, fetched):
-            if frame is None:
-                logger.debug(f"slot {slot}: frame gone from store, skipping this camera")
-                continue
-            try:
-                if not (isinstance(frame, np.ndarray) and frame.ndim == 3):
-                    frame = cv2.imdecode(frame, cv2.IMREAD_COLOR)
-                if not self.camera_prescaled:
-                    frame = cv2.resize(
-                        frame,
-                        (int(frame.shape[1] * self.resize), int(frame.shape[0] * self.resize)))
-                frames[slot] = frame
-            except Exception as e:
-                logger.error(f"slot {slot}: frame decode/resize failed: {e}")
+        for slot, frame in zip(present, frame_ring.get_many([frame_ids[slot] for slot in present])):
+            if frame is not None:
+                frames[slot] = frame if self.camera_prescaled else cv2.resize(
+                    frame, (int(frame.shape[1] * self.resize), int(frame.shape[0] * self.resize)))
         self.store_get_latencies.append(time.perf_counter() - t0)
 
         if not frames:
-            return
+            return None
 
         batch_slots = sorted(frames)
         self.frame_num += 1
-        self.timestamps.append(time.time())
+        step_time = time.time()
+        self.timestamps.append(step_time)
         self.frame_nums_received.append([fnums[s] for s in batch_slots] + [-1] * (self.num_cameras - len(batch_slots)))
         self.cameras_present.append(len(batch_slots))
 
-        # The cameras free-run, so "the same step" is not "the same instant".
-        # Record the spread so a run can be judged after the fact -- at 30 fps a
-        # skew of 1 frame is 33 ms, which is ~8 mm of 3D error on a fingertip
-        # moving 0.25 m/s. This is the number that justifies hardware sync.
+        # Spread of the step's frames: in frame numbers, and in capture time (NaN if <2 cameras stamped).
         valid_fnums = [fnums[s] for s in batch_slots if fnums[s] >= 0]
         self.frame_skew.append(max(valid_fnums) - min(valid_fnums) if len(valid_fnums) > 1 else 0)
-
         stamped = {s: caps[s] for s in batch_slots if caps[s] is not None and np.isfinite(caps[s])}
         self.time_skew_ms.append((max(stamped.values()) - min(stamped.values())) * 1e3
                                  if len(stamped) > 1 else float('nan'))
-        stale = set()
-        if self.max_frame_skew_ms is not None and len(stamped) > 1:
-            newest = max(stamped.values())
-            stale = {s for s, t in stamped.items() if (newest - t) * 1e3 > self.max_frame_skew_ms}
-        self.stale_cameras.append(sorted(stale))
 
-        # --- 3. pose estimation: N cameras through ONE model, ONE step ---
-        # DLC: a literal batched tensor forward pass. mediapipe: N landmarker
-        # instances run concurrently on a thread pool (see _infer_mediapipe) --
-        # its Python API has no tensor-batch call, so this is the closest
-        # equivalent. Either way, exactly one q_in-to-q_out step per output.
+        # --- 3. pose estimation: N cameras through ONE model, ONE step (mediapipe: N landmarkers on a thread pool) ---
         t0 = time.perf_counter()
-        try:
-            raw_2d = self._infer(frames, batch_slots)
-        except Exception as e:
-            logger.error(f"inference failed: {e}")
-            logger.error(traceback.format_exc())
-            self.inference_latencies.append(time.perf_counter() - t0)
-            return
+        raw_2d = self._infer(frames, batch_slots)
         self.inference_latencies.append(time.perf_counter() - t0)
+        # this step's detections travel with it: with `pipeline` the next _front replaces self._mp_dets before _back runs
+        return frames, batch_slots, starts, fnums, raw_2d, getattr(self, '_mp_dets', {}), step_time, step_start
 
+    def _back(self, frames, batch_slots, starts, fnums, raw_2d, dets, step_time, step_start):
+        """Association -> triangulation -> _finish_step (angles, logs, emit) for one _front result."""
+        self._mp_dets, self._step_time = dets, step_time
         if not self.triangulate:
             self.points_2d_log.append(raw_2d)
             self._emit(None, {}, starts, fnums, batch_slots, raw_2d, step_start)
@@ -1037,9 +1014,9 @@ class ProcessorBatch3D(Actor):
         if self.association in ('geometric', 'region'):
             t0 = time.perf_counter()
             if self.association == 'geometric':
-                points_3d, raw_2d = self._geometric_3d(frames, batch_slots, stale, raw_2d)
+                points_3d, raw_2d = self._geometric_3d(frames, batch_slots, raw_2d)
             else:
-                points_3d, raw_2d = self._region_3d(raw_2d, frames, batch_slots, stale)
+                points_3d, raw_2d = self._region_3d(raw_2d, frames, batch_slots)
             self.triangulate_latencies.append(time.perf_counter() - t0)
             self._finish_step(points_3d, raw_2d, starts, fnums, batch_slots, step_start)
             return
@@ -1054,7 +1031,7 @@ class ProcessorBatch3D(Actor):
 
         for slot in batch_slots:
             row = self.calib_row[slot]
-            if row is None or self.cgroup is None or slot in stale:
+            if row is None or self.cgroup is None:
                 continue
 
             pred = raw_2d[slot]
@@ -1105,7 +1082,7 @@ class ProcessorBatch3D(Actor):
             out[slot] = dets
         return out
 
-    def _geometric_3d(self, frames, batch_slots, stale, raw_2d=None):
+    def _geometric_3d(self, frames, batch_slots, raw_2d=None):
         """Steps 4-5 for hand_association: geometric. Returns (points_3d (42, 3),
         raw_2d for the GUI: each camera's detections that went into the 3D hand,
         placed in its right/left block)."""
@@ -1116,23 +1093,17 @@ class ProcessorBatch3D(Actor):
         dets, origin = [], []
         for slot in batch_slots:
             row = self.calib_row[slot]
-            if row is None or slot in stale:
+            if row is None:
                 continue
             fh, fw = frames[slot].shape[:2]
             size = self.calib_sizes[row]
             sx, sy = (size[0] / fw, size[1] / fh) if size is not None else (1.0, 1.0)
-            hsv = None
             for det in getattr(self, '_mp_dets', {}).get(slot, []):
                 xy, label, score = det[:3]
                 # weights: dlc = per-keypoint likelihoods; mediapipe = its one per-hand score on every keypoint
                 w = det[3] if len(det) > 3 else np.full(21, score)
                 if score < getattr(self, 'hand_gate', self.threshold):       # hand_gate: rtmpose_onnx's own, see _setup_dlc
                     continue
-                if self.glove_teal or self.glove_white:
-                    if hsv is None:
-                        hsv = cv2.cvtColor(frames[slot], cv2.COLOR_RGB2HSV)   # store frames are RGB
-                    if glove_mask(hsv, xy, self.glove_teal, self.glove_white):
-                        continue
                 dets.append((row, xy * [sx, sy], label, score, w))
                 origin.append((slot, xy, w))
         # every detection the tracker saw this step (calibration pixels), so a run
@@ -1178,14 +1149,14 @@ class ProcessorBatch3D(Actor):
             raw_2d[slot][dropped[0, :, rows[i]]] = np.nan
         return out[0].astype(points_3d.dtype), raw_2d
 
-    def _region_3d(self, raw_2d, frames, batch_slots, stale):
+    def _region_3d(self, raw_2d, frames, batch_slots):
         """Steps 4-5 for hand_association: region (dlc backend): the one held hand.
         Returns (points_3d (K, 3) with the hand in its block, raw_2d for the GUI = the 3D hand
         projected back into each camera)."""
         views, scale = {}, {}
         for slot in batch_slots:
             row = self.calib_row[slot]
-            if row is None or slot in stale:
+            if row is None:
                 continue
             fh, fw = frames[slot].shape[:2]
             size = self.calib_sizes[row]
@@ -1218,12 +1189,12 @@ class ProcessorBatch3D(Actor):
             points_3d = self._kinematic(points_3d)        # skeleton fit before the smoothing
         if points_3d is not None and (self.kalman3d is not None or self.continuity is not None):
             if self.kalman3d is not None:
-                points_3d = self.kalman3d.step(points_3d, self.timestamps[-1])
+                points_3d = self.kalman3d.step(points_3d, self._step_time)
             else:
                 points_3d = self.continuity.step(points_3d)
         # --- 6. joint angles ---
         t0 = time.perf_counter()
-        angles = self._joint_angles(points_3d)
+        angles = self._median_angles(self._joint_angles(points_3d))
         self.angle_latencies.append(time.perf_counter() - t0)
 
         self.points_2d_log.append(raw_2d)
@@ -1257,24 +1228,19 @@ class ProcessorBatch3D(Actor):
         gen_frame_num = max(valid_fnums) if valid_fnums else self.frame_num
 
         t0 = time.perf_counter()
-        try:
-            msg = {
-                'joint_angles': angles,
-                'joint_names': self.joint_names,
-                'points_3d': points_3d,
-                'points_2d': raw_2d,
-                'skeleton_idx': self.skeleton_idx,
-                'bodyparts': self.bodyparts,
-                'camera_start': camera_start,
-                'frame_num': gen_frame_num,
-                'camera_slots': batch_slots,
-                'camera_nums': [self.camera_nums[s] for s in batch_slots],
-                'frame_nums': {self.camera_nums[s]: int(fnums[s]) for s in batch_slots},    # every camera's own frame number
-            }
-            self.q_out.put(msg)
-        except Exception as e:
-            logger.error(f"q_out.put failed: {e}")
-            logger.error(traceback.format_exc())
+        self.q_out.put({
+            'joint_angles': angles,
+            'joint_names': self.joint_names,
+            'points_3d': points_3d,
+            'points_2d': raw_2d,
+            'skeleton_idx': self.skeleton_idx,
+            'bodyparts': self.bodyparts,
+            'camera_start': camera_start,
+            'frame_num': gen_frame_num,
+            'camera_slots': batch_slots,
+            'camera_nums': [self.camera_nums[s] for s in batch_slots],
+            'frame_nums': {self.camera_nums[s]: int(fnums[s]) for s in batch_slots},    # every camera's own frame number
+        })
         self.queue_put_latencies.append(time.perf_counter() - t0)
 
         self.total_latencies.append(time.perf_counter() - step_start)
@@ -1327,33 +1293,13 @@ class ProcessorBatch3D(Actor):
         return raw_2d
 
     def _infer_dlc(self, frames, batch_slots):
+        """DLC pose estimation for the cameras in batch_slots -> (num_cameras, K, 3) x, y, likelihood."""
         if self.dlc_engine == 'rtmpose_onnx':
             return self._infer_rtmpose(frames, batch_slots)
-        """DLC pose estimation for the cameras in batch_slots -> (num_cameras, K, 3) x, y, likelihood."""
-        batch = [frames[s] for s in batch_slots]
-        if self.dlc_engine == 'onnx':
-            raw_2d = np.full((self.num_cameras, self.n_keypoints, 3), np.nan)
-            for slot, pred in zip(batch_slots, self.dlc_onnx.inference(batch)):
-                if pred is not None:
-                    raw_2d[slot] = pred
-            return raw_2d
-        if self.detector_runner is not None:
-            # Top-down: detector finds the box(es), pose net runs on each crop.
-            ctx = self.detector_runner.inference(batch)
-            batch = list(zip(batch, ctx))
-        raw = self.pose_runner.inference(batch)
         raw_2d = np.full((self.num_cameras, self.n_keypoints, 3), np.nan)
-        for out_i, slot in enumerate(batch_slots):
-            try:
-                pred = np.asarray(raw[out_i]['bodyparts'][0], dtype=float)
-            except Exception as e:
-                logger.error(f"slot {slot}: could not read prediction: {e}")
-                continue
-            # DLCRNet emits offset columns 3/4; heatmap-only models emit x,y,score.
-            if pred.shape[1] >= 5:
-                pred[:, 0] += pred[:, 3]
-                pred[:, 1] += pred[:, 4]
-            raw_2d[slot] = pred[:, :3]
+        for slot, pred in zip(batch_slots, self.dlc_onnx.inference([frames[s] for s in batch_slots])):
+            if pred is not None:
+                raw_2d[slot] = pred
         return raw_2d
 
     def _infer_mediapipe(self, frames, batch_slots):
@@ -1376,11 +1322,7 @@ class ProcessorBatch3D(Actor):
             colour conversion here.
             """
             if self.mp_engine == 'onnx':
-                try:
-                    return slot, _onnx_result(self.landmarkers[slot].step(frames[slot]), frames[slot].shape)
-                except Exception as e:
-                    logger.warning(f"slot {slot}: onnx hand tracker failed ({e!r}); no hand this frame")
-                    return slot, None
+                return slot, _onnx_result(self.landmarkers[slot].step(frames[slot]), frames[slot].shape)
             mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frames[slot])
             # mediapipe occasionally raises while unpacking a result (seen:
             # AttributeError: Landmark from world-landmark conversion); treat that
@@ -1389,7 +1331,7 @@ class ProcessorBatch3D(Actor):
                 if self.mp_video_mode:
                     return slot, self.landmarkers[slot].detect_for_video(mp_image, ts_ms)
                 return slot, self.landmarkers[slot].detect(mp_image)
-            except Exception as e:
+            except AttributeError as e:
                 logger.warning(f"slot {slot}: mediapipe detect failed ({e!r}); no hand this frame")
                 return slot, None
 
@@ -1472,11 +1414,19 @@ class ProcessorBatch3D(Actor):
             points_2d = points_2d.copy()
             points_2d[:, seen < self.min_cameras, :] = np.nan
 
-        try:
-            return self.tri(points_2d, weights)
-        except Exception as e:
-            logger.error(f"triangulation failed: {e}")
-            return np.full((self.n_keypoints, 3), np.nan)
+        return self.tri(points_2d, weights)
+
+    def _median_angles(self, angles):
+        """angle_median: each angle -> the median of its last N values (NaN where it is not measured now)."""
+        if self._angle_hist.maxlen == 1:
+            return angles
+        now = np.array([angles[j] for j in self.joint_names])
+        self._angle_hist.append(now)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)          # an angle NaN in all of the last N steps
+            med = np.nanmedian(np.stack(self._angle_hist), axis=0)
+        med[np.isnan(now)] = np.nan
+        return {j: float(v) for j, v in zip(self.joint_names, med)}
 
     def _joint_angles(self, points_3d):
         """Joint angles, degrees, deviation from straight (0 = fully extended): the angle between the
@@ -1499,59 +1449,54 @@ class ProcessorBatch3D(Actor):
             logger.info("ProcessorBatch3D stopped (inactive)")
             return
 
-        if getattr(self, 'backend', None) == 'mediapipe':
-            try:
-                self.mp_executor.shutdown(wait=False, cancel_futures=True)
-                for lm in self.landmarkers:
-                    if hasattr(lm, 'close'):        # MediaPipe landmarkers; the ONNX tracker has nothing to close
-                        lm.close()
-            except Exception:
-                logger.error(f"error closing mediapipe landmarkers: {traceback.format_exc()}")
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)          # the step in flight is dropped
+        if self.backend == 'mediapipe':
+            self.mp_executor.shutdown(wait=False, cancel_futures=True)
+            for lm in self.landmarkers:
+                if hasattr(lm, 'close'):        # MediaPipe landmarkers; the ONNX tracker has nothing to close
+                    lm.close()
 
-        if getattr(self, 'rtm', None) is not None:
+        if self.backend == 'dlc' and self.dlc_engine == 'rtmpose_onnx':
             st = self.rtm.stats
             logger.info(f"rtmpose: {st['steps']} steps, detector ran on {st['detector_frames']} of {st['frames']} camera-frames "
                         f"({st['detector_calls']} calls), {st['tracked_crops']} crops from tracks / {st['detected_crops']} from boxes, "
                         f"{st['lost_tracks']} tracks lost")
 
-        try:
-            always = (self.points_2d_log, self.points_3d_log, self.angles_log, self.frame_nums_received)
-            optional = (self.points_2d_raw_log, self.points_3d_raw_log)   # raw = before Kalman / continuity
-            for log in always + tuple(l for l in optional if l):
-                np.save(self.out_folder / f"{log.dir.name}.npy", log.array())
-            if self.det_xy:
-                np.savez_compressed(self.out_folder / "batch3d_detections.npz", xy=self.det_xy.array(),
-                                    label=self.det_label.array(), score=self.det_score.array())
-            for log in always + optional + (self.det_xy, self.det_label, self.det_score):
-                log.drop_parts()
-            if self.kin_rms:
-                np.save(self.out_folder / "batch3d_kin_rms_mm.npy", np.asarray(self.kin_rms))
-                np.save(self.out_folder / "batch3d_lat_kinematic.npy", np.asarray(self.kin_ms) / 1e3)
-            if self.assoc_errors:
-                np.save(self.out_folder / "batch3d_assoc_reproj_px.npy", np.asarray(self.assoc_errors))
-            np.save(self.out_folder / "batch3d_joint_names.npy", np.asarray(self.joint_names))
-            np.save(self.out_folder / "batch3d_bodyparts.npy", np.asarray(self.bodyparts))
-            np.save(self.out_folder / "batch3d_timestamps.npy", np.asarray(self.timestamps))
-            np.save(self.out_folder / "batch3d_frame_skew.npy", np.asarray(self.frame_skew))
-            np.save(self.out_folder / "batch3d_time_skew_ms.npy", np.asarray(self.time_skew_ms))
-            np.save(self.out_folder / "batch3d_stale_cameras.npy", np.asarray(self.stale_cameras, dtype=object), allow_pickle=True)
-            np.save(self.out_folder / "batch3d_cameras_present.npy", np.asarray(self.cameras_present))
+        always = (self.points_2d_log, self.points_3d_log, self.angles_log, self.frame_nums_received)
+        optional = (self.points_2d_raw_log, self.points_3d_raw_log)   # raw = before Kalman / continuity
+        for log in always + tuple(l for l in optional if l):
+            np.save(self.out_folder / f"{log.dir.name}.npy", log.array())
+        if self.det_xy:
+            np.savez_compressed(self.out_folder / "batch3d_detections.npz", xy=self.det_xy.array(),
+                                label=self.det_label.array(), score=self.det_score.array())
+        for log in always + optional + (self.det_xy, self.det_label, self.det_score):
+            log.drop_parts()
+        if self.kin_rms:
+            np.save(self.out_folder / "batch3d_kin_rms_mm.npy", np.asarray(self.kin_rms))
+            np.save(self.out_folder / "batch3d_lat_kinematic.npy", np.asarray(self.kin_ms) / 1e3)
+        if self.assoc_errors:
+            np.save(self.out_folder / "batch3d_assoc_reproj_px.npy", np.asarray(self.assoc_errors))
+        np.save(self.out_folder / "batch3d_joint_names.npy", np.asarray(self.joint_names))
+        np.save(self.out_folder / "batch3d_bodyparts.npy", np.asarray(self.bodyparts))
+        np.save(self.out_folder / "batch3d_timestamps.npy", np.asarray(self.timestamps))
+        np.save(self.out_folder / "batch3d_frame_skew.npy", np.asarray(self.frame_skew))
+        np.save(self.out_folder / "batch3d_time_skew_ms.npy", np.asarray(self.time_skew_ms))
+        np.save(self.out_folder / "batch3d_cameras_present.npy", np.asarray(self.cameras_present))
 
-            np.save(self.out_folder / "batch3d_lat_queue_wait.npy", np.asarray(self.queue_wait_latencies))
-            np.save(self.out_folder / "batch3d_lat_store_get.npy", np.asarray(self.store_get_latencies))
-            np.save(self.out_folder / "batch3d_lat_inference.npy", np.asarray(self.inference_latencies))
-            np.save(self.out_folder / "batch3d_lat_triangulate.npy", np.asarray(self.triangulate_latencies))
-            np.save(self.out_folder / "batch3d_lat_angles.npy", np.asarray(self.angle_latencies))
-            np.save(self.out_folder / "batch3d_lat_queue_put.npy", np.asarray(self.queue_put_latencies))
-            np.save(self.out_folder / "batch3d_lat_total.npy", np.asarray(self.total_latencies))
+        np.save(self.out_folder / "batch3d_lat_queue_wait.npy", np.asarray(self.queue_wait_latencies))
+        np.save(self.out_folder / "batch3d_lat_store_get.npy", np.asarray(self.store_get_latencies))
+        np.save(self.out_folder / "batch3d_lat_inference.npy", np.asarray(self.inference_latencies))
+        np.save(self.out_folder / "batch3d_lat_triangulate.npy", np.asarray(self.triangulate_latencies))
+        np.save(self.out_folder / "batch3d_lat_angles.npy", np.asarray(self.angle_latencies))
+        np.save(self.out_folder / "batch3d_lat_queue_put.npy", np.asarray(self.queue_put_latencies))
+        np.save(self.out_folder / "batch3d_lat_total.npy", np.asarray(self.total_latencies))
 
-            if self.inference_latencies:
-                logger.info(f"median batched inference: {np.median(self.inference_latencies)*1000:.1f} ms "
-                            f"over {len(self.inference_latencies)} steps")
-            if self.frame_skew:
-                logger.info(f"frame skew across cameras: median {np.median(self.frame_skew):.1f}, "
-                            f"max {np.max(self.frame_skew)} frames")
-            logger.info(f"ProcessorBatch3D: saved {self.frame_num} frames to {self.out_folder}")
-        except Exception:
-            logger.error(f"could not save logs: {traceback.format_exc()}")
+        if self.inference_latencies:
+            logger.info(f"median batched inference: {np.median(self.inference_latencies)*1000:.1f} ms "
+                        f"over {len(self.inference_latencies)} steps")
+        if self.frame_skew:
+            logger.info(f"frame skew across cameras: median {np.median(self.frame_skew):.1f}, "
+                        f"max {np.max(self.frame_skew)} frames")
+        logger.info(f"ProcessorBatch3D: saved {self.frame_num} frames to {self.out_folder}")
         logger.info("ProcessorBatch3D stopped")

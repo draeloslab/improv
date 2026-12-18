@@ -128,6 +128,7 @@ class HandTracker3D:
         self.tri = triangulate or (lambda p, w=None: cgroup.triangulate(p, progress=False))
         self.min_common = min_common
         self.side_rule = side_rule
+        self._gate = self._chirality_mode() and side_rule.get('match_mm') is not None    # see _chir_conflict
 
     @staticmethod
     def _w(det):
@@ -162,7 +163,7 @@ class HandTracker3D:
 
     def _view_error(self, p3, row, xy, stat=np.nanmean):
         """Mean (or `stat`) reprojection error (px) of a 3D hand in one camera (inf if no keypoint in common)."""
-        e = np.linalg.norm(self.cg.project(p3)[row] - xy, axis=1)
+        e = np.linalg.norm(self.cg.cameras[row].project(p3).reshape(-1, 2) - xy, axis=1)
         return float(stat(e)) if np.isfinite(e).any() else np.inf
 
     def _chir_conflict(self, p3, votes):
@@ -220,15 +221,17 @@ class HandTracker3D:
         p3 = self.tri(arr.reshape(self.nrows, -1, 2),
                       wts.reshape(self.nrows, -1) if weighted else None).reshape(P, 21, 3)
         proj = self.cg.project(p3.reshape(-1, 3)).reshape(self.nrows, P, 21, 2)
-        cand = []
-        for j, (a, b) in enumerate(pairs):
-            if np.isfinite(p3[j, :, 0]).sum() < self.min_common:
-                continue
-            with np.errstate(all='ignore'):
-                e = np.mean([np.nanmean(np.linalg.norm(proj[dets[x][0], j] - dets[x][1], axis=1))
-                             for x in (a, b)])
-            if e < self.tol and self._size_ok(p3[j]) and not self._chir_conflict(p3[j], self._near_votes(p3[j])):
-                cand.append((e, a, b))
+        rows = np.array([d[0] for d in dets])
+        xy = np.stack([d[1] for d in dets])
+        ia, ib = np.array(pairs).T
+        j = np.arange(P)
+        with np.errstate(all='ignore'), warnings.catch_warnings():       # a pair sharing no keypoint: NaN, never a candidate
+            warnings.simplefilter('ignore', RuntimeWarning)
+            err = (np.nanmean(np.linalg.norm(proj[rows[ia], j] - xy[ia], axis=2), 1)
+                   + np.nanmean(np.linalg.norm(proj[rows[ib], j] - xy[ib], axis=2), 1)) / 2
+        ok = (np.isfinite(p3[:, :, 0]).sum(1) >= self.min_common) & (err < self.tol)
+        cand = [(err[j], pairs[j][0], pairs[j][1]) for j in np.flatnonzero(ok)
+                if self._size_ok(p3[j]) and not (self._gate and self._chir_conflict(p3[j], self._near_votes(p3[j])))]
         cand.sort()
         used, hands = set(), []
         for _, a, b in cand:
@@ -238,7 +241,7 @@ class HandTracker3D:
             rows = {dets[a][0], dets[b][0]}
             views = [(dets[a][0], dets[a][1], self._w(dets[a])), (dets[b][0], dets[b][1], self._w(dets[b]))]
             p = self._triangulate(views)
-            nv = self._near_votes(p)
+            nv = self._near_votes(p) if self._gate else 0.0
             for x in range(len(dets)):
                 if x in used or x in members or dets[x][0] in rows:
                     continue
@@ -248,7 +251,7 @@ class HandTracker3D:
                     ok = self._view_error(p, dets[x][0], dets[x][1]) < self.tol
                 else:
                     ok = self._view_error(p, dets[x][0], dets[x][1], np.nanmedian) < self.join_tol
-                if ok and self._chir_conflict(self._triangulate(views + [(dets[x][0], dets[x][1], self._w(dets[x]))]), nv):
+                if ok and self._gate and self._chir_conflict(self._triangulate(views + [(dets[x][0], dets[x][1], self._w(dets[x]))]), nv):
                     ok = False                       # this camera's hand would flip the hand's chirality
                 if ok:
                     members.append(x); rows.add(dets[x][0])
@@ -306,7 +309,7 @@ class HandTracker3D:
                 if e >= self.tol:
                     break
                 g = hands[gi]
-                if self._chir_conflict(self._triangulate([view(m) for m in g['members']] + [view(x)]), self._near_votes(g['p3'])):
+                if self._gate and self._chir_conflict(self._triangulate([view(m) for m in g['members']] + [view(x)]), self._near_votes(g['p3'])):
                     continue
                 g['members'].append(x); used.add(x); changed.add(gi)
                 break
@@ -410,22 +413,3 @@ class HandTracker3D:
                 out[side * 21:side * 21 + 21] = p
         self.prev_rows = {dets[x][0] for x, sd in enumerate(side_of_det) if sd is not None}
         return out, side_of_det
-
-
-def glove_mask(frame_hsv, xy, teal=(85, 112, 60), white=None):
-    """True if the hand's keypoints sit on an experimenter's glove (OpenCV HSV).
-    Measured: teal nitrile glove H~98 S~100; monkey hand H~8 S~48 V~47."""
-    h, w = frame_hsv.shape[:2]
-    samples = []
-    for x, y in np.asarray(xy, dtype=float):
-        if np.isfinite(x) and 2 <= x < w - 2 and 2 <= y < h - 2:
-            xi, yi = int(x), int(y)
-            samples.append(frame_hsv[yi - 2:yi + 3, xi - 2:xi + 3].reshape(-1, 3))
-    if not samples:
-        return False
-    hh, ss, vv = np.median(np.concatenate(samples), axis=0)
-    if teal is not None and teal[0] <= hh <= teal[1] and ss >= teal[2]:
-        return True
-    if white is not None and ss <= white[0] and vv >= white[1]:
-        return True
-    return False

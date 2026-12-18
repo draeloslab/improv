@@ -12,6 +12,9 @@ matched against the entries the camera itself reports (see `resolve`), ignoring 
 """
 import re
 
+import numpy as np
+from scipy.ndimage import median_filter
+
 #: config/camera_config.yaml `camera_params.trigger` defaults (anything not given there)
 DEFAULTS = dict(
     enabled=False,
@@ -111,3 +114,54 @@ def failures(report):
 def summary(report):
     """One line per property, for the log."""
     return '; '.join(f"{r['name']}={r['got']!r}" if r['ok'] else f"{r['name']} FAILED ({r['error']})" for r in report)
+
+
+# ---- which trigger pulse was each frame exposed on -------------------------------------------------------------------
+PERIOD_S = 1 / 59.934           # the Arduino's 60 Hz as measured on the host clock; only the starting value of the fit
+
+
+def pulse_numbers(host_times, period=PERIOD_S, smooth=9):
+    """Trigger-pulse number of every frame, from host capture times (seconds) of cameras sharing one trigger.
+
+    host_times: one increasing array per camera, all on the same clock. All cameras expose together, so one pulse grid
+    (period, phase) is fitted to all of them and the numbers are comparable across cameras. A camera that lost frames
+    skips numbers. A frame's lost-pulse count (grid position - frame index) never decreases, and a stamp can be late
+    (host load) but hardly early, so the count is the lowest value any later frame still allows, after a median filter.
+    Returns (numbers, period, phase, on_grid): on_grid is False for frames whose stamp is more than a quarter period off
+    their pulse -- their number is less certain (in 12-16 recordings: the loaded first seconds).
+    """
+    times = [np.asarray(t, float) for t in host_times]
+    t0 = min(t[0] for t in times)
+    times_rel = [t - t0 for t in times]
+    every = np.concatenate(times_rel)
+    phase = np.angle(np.mean(np.exp(2j * np.pi * every / period))) / (2 * np.pi) * period
+    for _ in range(6):
+        numbers = []
+        for t in times_rel:
+            lost = median_filter((t - phase) / period - np.arange(len(t)), size=smooth, mode='nearest')
+            lost = np.minimum.accumulate(np.round(lost)[::-1])[::-1].astype(int)
+            numbers.append(lost + np.arange(len(t)))
+        n = np.concatenate(numbers)
+        good = np.abs(every - phase - n * period) < 0.25 * period
+        period, phase = np.polyfit(n[good], every[good], 1)
+    on_grid = [np.abs(t - phase - k * period) < 0.25 * period for t, k in zip(times_rel, numbers)]
+    first = min(k[0] for k in numbers)
+    return [k - first for k in numbers], float(period), float(t0 + phase + first * period), on_grid
+
+
+def pulse_numbers_from_camera_clock(camera_times, host_times, period=PERIOD_S):
+    """pulse_numbers for recordings that also saved each camera's own clock (seconds). The gaps of that clock are exact;
+    the host times only set each camera's pulse 0 on the common grid."""
+    cams = []
+    for c in camera_times:
+        d = np.diff(np.asarray(c, float))
+        one = d[(d > 0.9 * period) & (d < 1.1 * period)]
+        p = np.median(one) if len(one) else period
+        cams.append(np.r_[0, np.cumsum(np.maximum(np.round(d / p), 1))].astype(int))
+    mapped = [np.asarray(c, float) + np.median(np.asarray(h, float) - np.asarray(c, float))
+              for c, h in zip(camera_times, host_times)]
+    t0 = min(m[0] for m in mapped)
+    step = np.mean([np.polyfit(n, m - t0, 1)[0] for n, m in zip(cams, mapped)])
+    numbers = [n + int(np.round(np.median((m - t0) / step - n))) for n, m in zip(cams, mapped)]
+    first = min(k[0] for k in numbers)
+    return [k - first for k in numbers], float(step), float(t0 + first * step)

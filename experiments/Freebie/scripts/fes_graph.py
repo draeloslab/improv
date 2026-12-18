@@ -8,6 +8,7 @@ shared actors (GUI, VideoScreen3D, ProcessorBatch3D, SenderUDP) and a `fes:` blo
       source: live            # live: CameraReader per camera | replay: Generator per camera (recorded video, never saved)
       cameras: [0, 1, 3, 6]   # physical camera numbers in slot order (slot i = frames{i}_in / images{i}_in)
       save_video: false       # live only: one VideoSaver per camera
+      save_every: 2           # live only: record every Nth frame (all cameras the same trigger pulses); processing gets all
       record_only: [1]        # live only: extra cameras that are recorded (need save_video) and shown, but not run through 2D / 3D
       generator: {session: '2026-10-07/111100'}    # replay only: extra kwargs for every Generator (subfolder: raw ...)
 
@@ -46,6 +47,7 @@ def expand(graph, cameras=None, save_video=None, record_only=None):
         raise ValueError(f"duplicate camera in {cams}: each slot needs its own physical camera")
     if source == "replay" and save:
         raise ValueError("replay graphs never save video (the Generator plays the recording)")
+    every = int(fes.get("save_every", 1))
 
     actors = graph.setdefault("actors", {})
     conns = graph.setdefault("connections", {})
@@ -58,7 +60,7 @@ def expand(graph, cameras=None, save_video=None, record_only=None):
             sinks.append(f"ObjectTracker.frames{slot}_in")
         if save:
             actors[f"VideoSaver{slot}"] = {"package": "actors.video_saver", "class": "VideoSaver",
-                                           "camera_num": cam, "method": "spawn"}
+                                           "camera_num": cam, "save_every": every, "method": "spawn"}
             sinks.append(f"VideoSaver{slot}.q_in")
         conns[f"Generator{slot}.q_out"] = sinks
 
@@ -66,7 +68,7 @@ def expand(graph, cameras=None, save_video=None, record_only=None):
         slot = len(cams) + i
         actors[f"Generator{slot}"] = {"package": package, "class": cls, "camera_num": cam}
         actors[f"VideoSaver{slot}"] = {"package": "actors.video_saver", "class": "VideoSaver",
-                                       "camera_num": cam, "method": "spawn"}
+                                       "camera_num": cam, "save_every": every, "method": "spawn"}
         conns[f"Generator{slot}.q_out"] = [f"VideoScreen3D.images{slot}_in", f"VideoSaver{slot}.q_in"]
 
     actors["VideoScreen3D"]["num_active_cameras"] = len(cams) + len(rec)

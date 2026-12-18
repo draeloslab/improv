@@ -55,7 +55,7 @@ scripts/fes-run.sh --auto mediapipe_gen.yaml             # replay a recording, h
 scripts/fes-run.sh --dry-run dlc_live.yaml               # preflight checks only
 ```
 
-Set `SENDER_UDP_IP` / `SENDER_UDP_PORT` for the UDP destination. Add `--save-video` to record raw video.
+Set `SENDER_UDP_IP` / `SENDER_UDP_PORT` for the UDP destination. Add `--save true` (or `false`) to override the graph's `save_video`.
 
 | Graph | Input | Pose | Output |
 |---|---|---|---|
